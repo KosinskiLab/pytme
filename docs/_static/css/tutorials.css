@@ -1,0 +1,11 @@
+/* Keep tutorial media legible on narrow screens and in either theme. */
+.tutorial-video {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    margin-block: 1.5rem;
+    border: 0;
+    border-radius: .4rem;
+}
+article .figure img { height: auto; }
+article .figure { margin-block: 1.5rem; }

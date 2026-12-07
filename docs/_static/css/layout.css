@@ -1,0 +1,23 @@
+/* Underline Python API links on hover or keyboard focus. */
+#content a.reference:has(> code.xref.py):not(:hover, :focus-visible) {
+    text-decoration-line: none;
+}
+
+/* Match the theme spacing between content blocks inside sphinx-design tabs. */
+.sd-tab-content > * + * {
+    margin-top: calc(var(--spacing, .25rem) * 6);
+}
+
+/* Tighten spacing in Python API docstring fields. */
+#content dl.py > dd > dl.field-list {
+    margin-top: 1.5rem;
+}
+
+#content dl.py > dd > dl.field-list dl,
+#content dl.py > dd > dl.field-list dt:not(:first-child) {
+    margin-top: .5rem;
+}
+
+#content dl.py > dd > dl.field-list p {
+    margin-block: .25rem;
+}

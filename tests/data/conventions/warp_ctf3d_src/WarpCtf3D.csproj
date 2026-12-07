@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AssemblyName>WarpCtf3D</AssemblyName>
+    <StartupObject>AstigmatismCtfVolume</StartupObject>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Runs Warp's CUDA kernels, so it needs the whole project. -->
+    <ProjectReference Include="$(WARP)/WarpLib/WarpLib.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,29 +1,27 @@
-import importlib
+"""
+Python Template Matching Engine.
 
-from .__version__ import __version__
+Worked examples of the Python API are in docs/guide/build-with-pytme.rst
+and at https://kosinskilab.github.io/pytme/guide/build-with-pytme.html.
 
-_module_map = {
-    ".density": ["Density"],
-    ".structure": ["Structure"],
-    ".orientations": ["Orientations"],
-    ".matching_data": ["MatchingData"],
-}
+Copyright (c) 2026 European Molecular Biology Laboratory
 
-_lazy_imports = {}
-for module_path, functions in _module_map.items():
-    for func_name in functions:
-        _lazy_imports[func_name] = (module_path, func_name)
+Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
+"""
+
+import logging
+
+__all__ = ["version"]
+
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 
-def __getattr__(name):
-    module_path, attr_name = _lazy_imports.get(name, ("", ""))
+def version() -> str:
+    """Installed version of pytme, ``unknown`` if it is not installed."""
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _package_version
 
-    if not module_path:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-    mod = importlib.import_module(module_path, __name__)
-    if attr_name:
-        mod = getattr(mod, attr_name)
-
-    globals()[name] = mod
-    return mod
+    try:
+        return _package_version("pytme")
+    except PackageNotFoundError:
+        return "unknown"

@@ -1,179 +1,224 @@
 """
-Implements an interface for the composition of complex Fourier fitlers.
+Interface for the composition of filters.
 
-Defines ComposableFilter, an abstract representation of filters that can
-be used in composition, and Compose, which implements the actual composition.
-
-Copyright (c) 2024 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-from typing import Tuple, Dict
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from typing import ClassVar, Literal
 
-from ._utils import crop_real_fourier
-from ..backends import backend as be
+from .utils import crop_real_fourier
 
-__all__ = ["Compose", "ComposableFilter"]
+__all__ = ["ChainTransform", "ComposableFilter", "Compose"]
+
+FilterLayout = Literal["grid", "tilt_stack"]
+
+
+def _crop_real_result(result: dict) -> None:
+    result["data"] = crop_real_fourier(result["data"])
+    if result.get("data_weights") is not None:
+        result["data_weights"] = crop_real_fourier(result["data_weights"])
 
 
 class ComposableFilter(ABC):
     """
     Base class for composable filters.
 
-    This class provides a standard interface for filters used in template matching
-    and reconstruction. It automatically handles:
-
-    - Parameter merging between instance attributes and runtime arguments
-    - Fourier space shifting when needed
-    - Real Fourier transform cropping for efficiency
-    - Standardized result dictionary formatting
-
-    Subclasses need to implement :py:meth:`ComposableFilter._evaluate` which
-    contains the core filter computation logic.
-
-    By default, all filters are assumed to be multiplicative in Fourier space,
-    which covers the vast majority of use cases (bandpass, CTF, wedge, whitening, etc.).
-    Only explicitly specify non-multiplicative behavior when needed.
+    Attributes
+    ----------
+    free_fields : tuple of str
+        Fields a caller may override through ``params``.
+    layout : {"grid", "tilt_stack"}
+        A single Fourier grid for the image or volume, or a stack of Fourier
+        planes with one plane per tilt. Defaults to ``"grid"``.
     """
 
+    free_fields: ClassVar[tuple[str, ...]] = ()
+    layout: ClassVar[FilterLayout] = "grid"
+
     @abstractmethod
-    def _evaluate(self, **kwargs) -> Dict:
+    def _evaluate(self, **kwargs) -> dict:
         """
-        Compute the actual filter given a set of keyword parameters.
+        Return ``data``, ``shape`` and optional ``data_weights``.
+
+        Read tunable fields with ``params.get("name", self.name)`` and other
+        fields from ``self``.
+        """
+
+    def __call__(
+        self,
+        *,
+        params: dict | None = None,
+        real: bool = False,
+        **kwargs,
+    ) -> dict:
+        """
+        Create the filter mask.
 
         Parameters
         ----------
+        params : dict, optional
+            Overrides for fields listed in :py:attr:`free_fields`.
+        real : bool, default False
+            Crop the mask and any sample weights to the ``rfftn`` half grid.
         **kwargs : dict
-            Merged parameters from instance attributes and runtime arguments
-            passed to :py:meth:`__call__`. This includes both the filter's
-            configuration parameters and any runtime overrides.
+            Per-evaluation arguments such as ``shape`` and the chained ``data``.
 
         Returns
         -------
-        Dict
-            Dictionary containing the filter result and metadata. Required keys:
+        dict
+            ``data``, ``shape`` and optional ``data_weights``.
 
-            - data : BackendArray or array-like
-                The computed filter data
-            - shape : tuple of int
-                Input shape the filter was built for.
-
-            Optional keys:
-            - is_multiplicative_filter : bool
-                Whether the filter is multiplicative in Fourier space (default True)
+        Raises
+        ------
+        ValueError
+            If ``params`` names a field outside :py:attr:`free_fields` or
+            ``kwargs`` names an instance field.
         """
+        params = {} if params is None else params
+        unknown = set(params) - set(type(self).free_fields)
+        if unknown:
+            raise ValueError(
+                f"{type(self).__name__} cannot tune {sorted(unknown)}; it exposes "
+                f"{sorted(type(self).free_fields)}."
+            )
 
-    def __call__(self, return_real_fourier: bool = False, **kwargs) -> Dict:
-        """
-        This method provides the standard interface for creating of composable
-        filter masks.
+        # Use params for per-call overrides of instance fields.
+        shadowed = set(kwargs) & set(vars(self))
+        if shadowed:
+            raise ValueError(
+                f"{type(self).__name__} takes {sorted(shadowed)} on the instance "
+                f"or through params, not as a keyword. It exposes "
+                f"{sorted(type(self).free_fields)} through params."
+            )
 
-        It merges instance attributes with runtime parameters, and ensures
-        Fourier conventions are consistent across filters. By default, the
-        full unreduced shape of the filters is returned with the DC component
-        at the origin of the array.
+        ret = self._evaluate(params=params, **kwargs)
 
-        Parameters
-        ----------
-        return_real_fourier : bool, optional
-            Whether to crop the filter mask for compatibility with real input
-            FFTs (i.e., :py:func:`numpy.fft.rfft`). When True, only the
-            positive frequency components are returned, reducing memory usage
-            and computation time for real-valued inputs. Default is False.
-        **kwargs : dict
-            Additional keyword arguments passed to :py:meth:`_evaluate`.
-            These will override existing class instance attributes.
-
-        Returns
-        -------
-        Dict
-            - data : BackendArray
-                The processed filter data, converted to the appropriate backend
-                array type and with fourier operations applied as needed.
-            - shape : tuple of int or None
-                Shape for which the filter was created
-            - return_real_fourier : bool
-                The value of the return_real_fourier parameter
-            - is_multiplicative_filter : bool
-                Whether the filter is multiplicative in Fourier space
-            - Additional metadata from the filter implementation
-        """
-        ret = self._evaluate(**(vars(self) | kwargs))
-
-        # This parameter is only here to allow for using Composable filters outside
-        # the context of a Compose operation. Internally, we require return_real_fourier
-        # to be False, e.g., for filters that require reconstruction.
-        if return_real_fourier:
-            ret["data"] = crop_real_fourier(ret["data"])
-
-        if ret["data"] is not None:
-            ret["data"] = be.to_backend_array(ret["data"])
-        ret["return_real_fourier"] = return_real_fourier
+        # Compose crops to the half grid after all stages run.
+        if real:
+            _crop_real_result(ret)
         return ret
+
+
+class ChainTransform(ComposableFilter):
+    """
+    Transform the accumulated data and replace it with the result.
+
+    Attributes
+    ----------
+    input_layout : {"grid", "tilt_stack"}
+        Layout of the accumulated data passed to ``_evaluate``. Defaults to
+        ``"grid"``. The result has the layout declared by ``layout``.
+    """
+
+    input_layout: ClassVar[FilterLayout] = "grid"
 
 
 class Compose:
     """
-    Compose a series of filters.
+    Multiply filter masks and replace the result at each chain transform.
 
     Parameters
     ----------
-    transforms : tuple of :py:class:`ComposableFilter`.
-        Tuple of filter instances.
+    transforms : sequence of ComposableFilter
+        Filters, applied in order.
+
+    Raises
+    ------
+    ValueError
+        If an element is not a :py:class:`ComposableFilter`.
     """
 
-    def __init__(self, transforms: Tuple[ComposableFilter, ...]):
+    def __init__(self, transforms: Sequence[ComposableFilter]):
         for transform in transforms:
             if not isinstance(transform, ComposableFilter):
                 raise ValueError(f"{transform} is not a child of {ComposableFilter}.")
 
         self.transforms = transforms
 
-    def __call__(self, return_real_fourier: bool = False, **kwargs) -> Dict:
+    @property
+    def layout(self) -> FilterLayout | None:
+        """Layout of the final result, or None for an empty chain."""
+        return self.transforms[-1].layout if self.transforms else None
+
+    def __call__(
+        self,
+        *,
+        params: dict[int, dict] | None = None,
+        real: bool = False,
+        **kwargs,
+    ) -> dict:
         """
-        Apply the sequence of filters in order, chaining their outputs.
+        Evaluate the filter chain.
 
         Parameters
         ----------
-        return_real_fourier : bool, optional
-            Whether to crop the filter mask for compatibility with real input
-            FFTs (i.e., :py:func:`numpy.fft.rfft`). When True, only the
-            positive frequency components are returned, reducing memory usage
-            and computation time for real-valued inputs. Default is False.
+        params : dict, optional
+            Per-filter overrides keyed by position in ``transforms``.
+        real : bool, default False
+            Crop the final mask and any sample weights to the ``rfftn`` half grid.
         **kwargs : dict
-            Keyword arguments passed to the first filter and propagated through
-            the pipeline.
+            Per-evaluation arguments passed to every filter.
 
         Returns
         -------
-        Dict
-            Result dictionary from the final filter in the composition, containing:
+        dict
+            Final filter metadata with the accumulated JAX array in ``data``.
+            ``data_weights`` carries the latest weights. A transform clears
+            earlier weights. An empty chain returns ``{}``.
 
-            - data : BackendArray
-                The final composite filter data. For multiplicative filters, this is
-                the element-wise product of all individual filter outputs.
-            - shape : tuple of int
-                Shape of the filter data
-            - return_real_fourier : bool
-                Whether the output is compatible with real FFTs
-            - Additional metadata from the filter pipeline
+        Raises
+        ------
+        ValueError
+            If ``params`` has a key outside the chain, or two filters have
+            incompatible layouts.
         """
+        import jax.numpy as jnp
+
         meta = {}
         if not len(self.transforms):
             return meta
 
-        for transform in self.transforms:
-            kwargs.update(meta)
-            ret = transform(**kwargs)
+        params = {} if params is None else params
+        unknown = set(params) - set(range(len(self.transforms)))
+        if unknown:
+            raise ValueError(f"Parameter index {sorted(unknown)} is outside the chain.")
 
-            if ret.get("is_multiplicative_filter", True):
-                prev_data = meta.pop("data", None)
+        # data_weights is an auxiliary channel used in normalization.
+        layout, weights = None, None
+        for index, transform in enumerate(self.transforms):
+            replaces_data = isinstance(transform, ChainTransform)
+            expected = transform.input_layout if replaces_data else transform.layout
+            if layout is not None and layout != expected:
+                raise ValueError(
+                    f"{type(transform).__name__} expects {expected}, got {layout}."
+                )
+
+            step = {**kwargs, **meta}
+            if weights is not None:
+                step["data_weights"] = weights
+            ret = transform(params=params.get(index), **step)
+
+            # Convert filter outputs to JAX arrays for differentiation.
+            if ret.get("data") is not None:
+                ret["data"] = jnp.asarray(ret["data"])
+
+            if replaces_data:
+                weights = None
+            else:
+                prev_data = meta.get("data")
                 if prev_data is not None:
-                    ret["data"] = be.multiply(ret["data"], prev_data)
-            meta = ret
+                    ret["data"] = ret["data"] * prev_data
 
-        if return_real_fourier:
-            meta["data"] = crop_real_fourier(meta["data"])
+            weights = ret.get("data_weights", weights)
+            layout, meta = transform.layout, ret
+
+        if weights is not None:
+            meta["data_weights"] = weights
+
+        if real:
+            _crop_real_result(meta)
         return meta

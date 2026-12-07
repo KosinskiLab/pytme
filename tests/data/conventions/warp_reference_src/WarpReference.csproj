@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>WarpReference</RootNamespace>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>CS0169;CS0414;CS0649;CS8981;SYSLIB0011</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Driver.cs" />
+    <Compile Include="$(WARP)/WarpLib/Tools/*.cs" Exclude="$(WARP)/WarpLib/Tools/CommandLineParserHelper.cs" />
+    <Compile Include="$(WARP)/WarpLib/Headers/*.cs" />
+    <Compile Include="$(WARP)/WarpLib/*.cs" Exclude="$(WARP)/WarpLib/OptionsWarp.cs;$(WARP)/WarpLib/WarpWorker.cs;$(WARP)/WarpLib/WorkerWrapper.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Accord" Version="3.8.0" />
+    <PackageReference Include="Accord.Math" Version="3.8.0" />
+    <PackageReference Include="ZLinq" Version="1.4.9" />
+    <PackageReference Include="ZLinq.DropInGenerator" Version="1.4.9">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="MathNet.Numerics" Version="5.0.0" />
+    <PackageReference Include="BitMiracle.LibTiff.NET" Version="2.4.649" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="SkiaSharp" Version="3.119.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="3.119.0" />
+    <PackageReference Include="CommandLineParser" Version="2.9.1" />
+  </ItemGroup>
+  <Target Name="DumpCompileList" AfterTargets="Build">
+    <WriteLinesToFile File="$(OutputPath)compiled_files.txt" Lines="@(Compile->'%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="false" />
+  </Target>
+</Project>

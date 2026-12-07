@@ -1,516 +1,355 @@
 """
-Implements various means of generating rotation matrices.
+Rotation sampling, Euler conversions and point-group symmetry helpers.
 
-Copyright (c) 2023-2025 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-import yaml
 import warnings
-from typing import Tuple, Optional
-from os.path import join, dirname
+from collections.abc import Sequence
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .types import NDArray
+from .utils.karney import sample_quaternions as _sample_quaternions
 
 __all__ = [
-    "get_cone_rotations",
-    "align_vectors",
-    "euler_to_rotationmatrix",
-    "euler_from_rotationmatrix",
-    "get_rotation_matrices",
     "align_to_axis",
+    "align_vectors",
+    "euler_from_matrix",
+    "euler_to_matrix",
+    "get_symmetry_matrices",
+    "reduce_rotations_by_symmetry",
+    "sample_rotations",
 ]
 
 
-def _sample_cone(
-    angle: float, sampling: float, axis: Tuple[float] = (0, 0, 1)
-) -> NDArray:
+def euler_to_matrix(
+    angles: Sequence[float] | np.ndarray, seq: str = "ZYZ"
+) -> np.ndarray:
     """
-    Sample points uniformly on a spherical cap.
+    Convert Euler angles to rotation matrices.
 
     Parameters
     ----------
-    angle : float
-        Half-angle of the cone in degrees.
-    sampling : float
-        Target angular spacing between points in degrees.
-    axis : tuple of floats
-        Cone axis direction.
-
-    Returns
-    -------
-    NDArray
-        Array of points around axis with shape n,3.
-    """
-    angle = np.radians(min(max(angle, 0), 180))
-
-    # Surface area of unit spherical cap A = 2π(1 - cos(angle))
-    # Each point covers approximately sampling squre in steradians
-    cap_area = 2 * np.pi * (1 - np.cos(angle))
-    area_per_point = (np.radians(sampling)) ** 2
-    n_samples = max(1, int(np.ceil(cap_area / area_per_point)))
-
-    # Same construction as Mosaic
-    indices = np.arange(0, n_samples, dtype=float) + 0.5
-    phi = np.arccos(1 - (1 - np.cos(angle)) * indices / n_samples)
-    theta = np.pi * (1 + 5**0.5) * indices
-
-    points = np.column_stack(
-        [np.cos(theta) * np.sin(phi), np.sin(theta) * np.sin(phi), np.cos(phi)]
-    )
-    rotation = Rotation.from_matrix(align_vectors((0, 0, 1), axis))
-    return rotation.apply(points)
-
-
-def get_cone_rotations(
-    cone_angle: float,
-    cone_sampling: float,
-    axis_angle: Optional[float] = None,
-    axis_sampling: Optional[float] = None,
-    reference: Tuple[float] = (0, 0, 1),
-    n_symmetry: Optional[int] = None,
-    **kwargs,
-) -> NDArray:
-    """
-    Generate rotations describing the possible placements of a vector in a cone.
-
-    Parameters
-    ----------
-    cone_angle : float
-        Half-angle of the cone in degrees. Defines the maximum angular deviation
-        from the reference direction. Must be in range (0, 180].
-    cone_sampling : float
-        Angular spacing between sample points on the cone surface in degrees.
-    axis_angle : float, optional
-        Total rotation angle around the reference direction in degrees. Defaults
-        to 360.0 for complete in-plane rotation.
-    axis_sampling : float, optional
-        Angular spacing for in-plane rotations along the reference in degrees.
-        If None, uses the value of cone_sampling.
-    reference : Tuple[float], optional
-        The central direction of the cone as a 3D vector (x, y, z). Rotations
-        will map this direction onto the cone surface. Defaults to z unit vector.
-    n_symmetry : int, optional
-        Symmetry order of the object around the reference direction.
-        The axis_angle is divided by this value. For example, use n_symmetry=2
-        for C2 symmetry. Default is 1 (no symmetry).
-
-    Returns
-    -------
-    NDArray
-        Array of rotation matrices with shape (n, 3, 3).
-
-    Examples
-    --------
-    Sample orientations within 30° of the z-axis with full in-plane rotation:
-
-    >>> rotations = get_cone_rotations(
-    ...     cone_angle=30.0,
-    ...     cone_sampling=10.0,
-    ...     reference=(0, 0, 1)
-    ... )
-
-    Limited search with 2-fold symmetry around x-axis:
-
-    >>> rotations = get_cone_rotations(
-    ...     cone_angle=45.0,
-    ...     cone_sampling=15.0,
-    ...     axis_angle=180.0,
-    ...     reference=(1, 0, 0),
-    ...     n_symmetry=2
-    ... )
-
-    Notes
-    -----
-    The total number of rotations is approximately:
-        N ≈ (2π(1 - cos(cone_angle)) / cone_sampling²) × (axis_angle / axis_sampling)
-    """
-    axis_angle = 360.0 if axis_angle is None else axis_angle
-    axis_sampling = cone_sampling if axis_sampling is None else axis_sampling
-
-    reference = np.asarray(reference).astype(np.float32)
-    reference /= np.linalg.norm(reference)
-
-    if n_symmetry is not None:
-        axis_angle /= n_symmetry
-
-    phi_steps = np.maximum(np.round(axis_angle / axis_sampling), 1).astype(int)
-    phi = np.linspace(-axis_angle / 2, axis_angle / 2, phi_steps, endpoint=False)
-    axis_rotation = Rotation.from_rotvec(reference * np.radians(phi)[:, None])
-
-    if cone_angle <= 0:
-        return axis_rotation.as_matrix()
-
-    points = _sample_cone(angle=cone_angle, sampling=cone_sampling, axis=reference)
-    rotations = Rotation.concatenate(
-        [
-            axis_rotation * Rotation.from_matrix(align_vectors(reference, x))
-            for x in points
-        ]
-    )
-    return rotations.as_matrix()
-
-
-def align_vectors(base: NDArray, target: NDArray = (0, 0, 1)) -> NDArray:
-    """
-    Compute the rotation matrix or Euler angles required to align an initial
-    vector with a target vector. As align_vectors(base, target) @ base = target
-
-    Parameters
-    ----------
-    base : NDArray
-        The basis vector. Can be shape (d,) or (n, d).
-    target : NDArray, optional
-        The vector to map base to. Can be shape (d,) or (n, d). Default is (0,0,1).
-
-    Returns
-    -------
-    NDArray
-        Rotation matrix mapping base to target.
-    """
-    base = np.atleast_2d(base)
-    target = np.atleast_2d(target)
-
-    nb, nt = base.shape[0], target.shape[0]
-    if not (nt == nb or nt == 1 or nb == 1):
-        raise ValueError(
-            f"Incompatible shapes: base {base.shape}, target {target.shape}. "
-            "Provide either a single target or one per base."
-        )
-
-    base = base / np.linalg.norm(base, axis=1, keepdims=True)
-    target = target / np.linalg.norm(target, axis=1, keepdims=True)
-
-    # Rotation.from_quat expects scalar-last. Support for scalar first via
-    # scalar_first flag was not added until scipy v.14.0
-    quat = _align_vectors_to_quat(base, target)
-    rotation = Rotation.from_quat(quat[:, (1, 2, 3, 0)])
-
-    rotation = rotation.as_matrix().astype(np.float32)
-    if base.shape[0] == 1:
-        return np.squeeze(rotation)
-    return rotation
-
-
-def _align_vectors_to_quat(vec1: np.ndarray, vec2: np.ndarray) -> np.ndarray:
-    """
-    Compute quaternions for shortest rotation aligning vec1 to vec2.
-
-    Parameters
-    ----------
-    vec1, vec2 : np.ndarray
-        Normalized vectors, shape (N, 3).
+    angles : tuple of float
+        Euler angles in degrees, shape ``(3,)`` or ``(n, 3)``.
+    seq : str, optional
+        Euler angle convention, intrinsic ZYZ by default.
 
     Returns
     -------
     np.ndarray
-        Quaternions [w, x, y, z], shape (N, 4).
-    """
-    axis = np.cross(vec1, vec2)
-    cos_angle = np.sum(vec1 * vec2, axis=1)
-
-    aligned = cos_angle > (1 - 1e-8)
-    opposite = cos_angle < (-1 + 1e-8)
-    normal = ~(aligned | opposite)
-
-    quaternions = np.empty((vec1.shape[0], 4))
-    quaternions[aligned] = [1, 0, 0, 0]
-
-    # Half angle
-    if np.any(normal):
-        w = np.sqrt((1 + cos_angle[normal]) / 2)
-        xyz = axis[normal] / (2 * w[:, np.newaxis])
-        quaternions[normal, 0] = w
-        quaternions[normal, 1:] = xyz
-
-    # Opposite
-    if np.any(opposite):
-        for i in np.where(opposite)[0]:
-            v = vec1[i]
-            perp = np.cross(v, [1, 0, 0]) if abs(v[0]) < 0.9 else np.cross(v, [0, 1, 0])
-            perp = perp / np.linalg.norm(perp)
-            quaternions[i] = [0, perp[0], perp[1], perp[2]]
-
-    return quaternions
-
-
-def euler_to_rotationmatrix(angles: Tuple[float], seq: str = "ZYZ") -> NDArray:
-    """
-    Convert Euler angles to a rotation matrix.
-
-    Parameters
-    ----------
-    angles : tuple
-        Euler angles in degrees.
-    seq : str, optional
-        Euler angle convention, defaults to ZYZ.
-
-    Returns
-    -------
-    NDArray
-        Corresponding rotation matrix.
+        Float64 rotation matrices of shape ``(3, 3)`` or ``(n, 3, 3)``.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         rotation = Rotation.from_euler(seq=seq, angles=angles, degrees=True)
-        return rotation.as_matrix().astype(np.float32)
+        return rotation.as_matrix()
 
 
-def euler_from_rotationmatrix(rotation_matrix: NDArray, seq: str = "ZYZ") -> NDArray:
+def euler_from_matrix(rotation_matrix: np.ndarray, seq: str = "ZYZ") -> np.ndarray:
     """
-    Convert a rotation matrix to Euler angles.
+    Convert rotation matrices to Euler angles.
 
     Parameters
     ----------
-    rotation_matrix : NDArray
-        Rotation matrix (d,d).
+    rotation_matrix : np.ndarray
+        Rotation matrices of shape ``(3, 3)`` or ``(n, 3, 3)``.
     seq : str, optional
-        Euler angle convention, default to intrinsic ZYZ.
+        Euler angle convention, intrinsic ZYZ by default.
 
     Returns
     -------
-    NDArray
-        Corresponding Euler angles in degrees.
+    np.ndarray
+        Euler angles in degrees, shape ``(3,)`` or ``(n, 3)``.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         return Rotation.from_matrix(rotation_matrix).as_euler(seq=seq, degrees=True)
 
 
-def get_rotation_matrices(
-    angular_sampling: float, dim: int = 3, use_optimized_set: bool = True
-) -> NDArray:
+def sample_rotations(angular_sampling: float, ndim: int) -> tuple[np.ndarray, float]:
     """
-    Returns rotation matrices with desired ``angular_sampling`` rate.
+    Sample rotation matrices covering SO(``ndim``) at roughly uniform spacing.
+
+    2D uses uniform steps around the circle. 3D uses the smallest certified
+    Karney covering whose radius meets ``angular_sampling``, or an uncertified C48
+    grid for finer requests.
 
     Parameters
     ----------
     angular_sampling : float
-        The desired angular sampling in degrees.
-    dim : int, optional
-        Dimension of the rotation matrices.
-    use_optimized_set : bool, optional
-        Use optimized rotational sets, True by default and available for dim=3.
-
-    Notes
-    -----
-    For dim = 3 optimized sets are used, otherwise QR-decomposition.
+        Maximum covering radius in degrees, approximate for uncertified grids.
+    ndim : int
+        2 or 3.
 
     Returns
     -------
-    NDArray
-        Array of shape (n, d, d) containing n rotation matrices.
+    tuple of np.ndarray and float
+        Rotation matrices ``(n, ndim, ndim)`` and the achieved spacing in degrees.
+
+    Raises
+    ------
+    ValueError
+        If ``angular_sampling`` is not positive and finite, or ``ndim`` is not 2
+        or 3.
     """
-    if dim == 3 and use_optimized_set:
-        quaternions, *_ = _load_quaternions_by_angle(angular_sampling)
-        return Rotation.from_quat(quaternions).as_matrix()
+    if not np.isfinite(angular_sampling) or angular_sampling <= 0:
+        raise ValueError("angular_sampling must be positive and finite")
 
-    num_rotations = dim * (dim - 1) // 2
-    k = int((360 / angular_sampling) ** num_rotations)
-    As = np.random.randn(k, dim, dim)
-    ret, _ = np.linalg.qr(As)
-    dets = np.linalg.det(ret)
-    neg_dets = dets < 0
-    ret[neg_dets, :, -1] *= -1
-    ret[0] = np.eye(dim, dtype=ret.dtype)
-    return ret
+    if ndim == 2:
+        n_steps = max(round(360.0 / angular_sampling), 1)
+        theta = np.linspace(0.0, 2 * np.pi, n_steps, endpoint=False)
+        c, s = np.cos(theta), np.sin(theta)
+        matrices = np.stack(
+            [np.stack([c, -s], axis=-1), np.stack([s, c], axis=-1)], axis=-2
+        )
+        return matrices, 360.0 / n_steps
+
+    if ndim != 3:
+        raise ValueError("Only 2D and 3D rotations are supported.")
+
+    # The constructors use scalar-first (w,x,y,z); scipy expects scalar-last.
+    quat, realised = _sample_quaternions(angular_sampling)
+    matrices = Rotation.from_quat(quat[:, (1, 2, 3, 0)]).as_matrix()
+    return matrices, realised
 
 
-def _load_quaternions_by_angle(
-    angular_sampling: float,
-) -> Tuple[NDArray, NDArray, float]:
+def align_vectors(
+    base: Sequence[float] | np.ndarray,
+    target: Sequence[float] | np.ndarray = (0, 0, 1),
+) -> np.ndarray:
     """
-    Get orientations and weights proportional to the given angular_sampling.
+    Shortest rotation aligning ``base`` with ``target``.
+
+    For unit vectors, each returned matrix ``R`` satisfies ``R.T @ base == target``.
 
     Parameters
     ----------
-    angular_sampling : float
-        Requested angular sampling.
+    base : array_like
+        Vector or batch of vectors of shape ``(3,)`` or ``(n, 3)``.
+    target : array_like, optional
+        Direction or batch of directions to map onto, shape ``(3,)`` or ``(n, 3)``.
+        A single vector on either side broadcasts over the other side.
 
     Returns
     -------
-    Tuple[NDArray, NDArray, float]
-        Quaternions (x,y,z,w), associated weights and realized angular sampling.
+    np.ndarray
+        Float64 rotation matrices. Two unbatched vectors give shape ``(3, 3)``.
+        If either input is batched the shape is ``(n, 3, 3)``.
+
+    Raises
+    ------
+    ValueError
+        If the shapes are incompatible or a vector is zero or non-finite.
     """
-    # Metadata contains (N orientations, rotational sampling, coverage as values)
-    with open(join(dirname(__file__), "data", "metadata.yaml"), "r") as infile:
-        metadata = yaml.full_load(infile)
+    base, target = (
+        np.asarray(base, dtype=np.float64),
+        np.asarray(target, dtype=np.float64),
+    )
+    if any(v.ndim not in (1, 2) or v.shape[-1] != 3 for v in (base, target)):
+        raise ValueError("Alignment vectors must have shape (3,) or (n, 3).")
+    unbatched = base.ndim == target.ndim == 1
+    base, target = np.broadcast_arrays(np.atleast_2d(base), np.atleast_2d(target))
+    base_norm = np.linalg.norm(base, axis=-1, keepdims=True)
+    target_norm = np.linalg.norm(target, axis=-1, keepdims=True)
+    if any(np.any((n == 0) | ~np.isfinite(n)) for n in (base_norm, target_norm)):
+        raise ValueError("Alignment vectors must be finite and nonzero.")
+    if not len(base):
+        return np.empty((0, 3, 3), dtype=np.float64)
 
-    set_diffs = {
-        setname: abs(angular_sampling - set_angle)
-        for setname, (_, set_angle, _) in metadata.items()
-    }
-    fname = min(set_diffs, key=set_diffs.get)
+    base, target = base / base_norm, target / target_norm
+    axis = np.cross(base, target)
+    sine = np.linalg.norm(axis, axis=1)
+    cosine = np.sum(base * target, axis=1)
 
-    infile = join(dirname(__file__), "data", fname)
-    quat_weights = np.load(infile)
+    # Exact antiparallel vectors can turn about any perpendicular axis.
+    opposite = (sine == 0) & (cosine < 0)
+    if np.any(opposite):
+        vectors = base[opposite]
+        basis = np.where(np.abs(vectors[:, :1]) < 0.9, [1, 0, 0], [0, 1, 0])
+        axis[opposite] = np.cross(vectors, basis)
 
-    # Quat weights are scalar first (w,x,y,z), but scipy expects (x,y,z,w)
-    quat = quat_weights[:, (1, 2, 3, 0)]
-    weights = quat_weights[:, -1]
-    return quat, weights, metadata[fname][0]
+    norm = np.linalg.norm(axis, axis=1)
+    angle = np.arctan2(sine, cosine)
+    scale = np.divide(angle, norm, out=np.zeros_like(angle), where=norm > 0)
+    rotation = Rotation.from_rotvec(axis * scale[:, None]).as_matrix()
+    rotation = np.swapaxes(rotation, 1, 2)
+    return rotation[0] if unbatched else rotation
 
 
 def align_to_axis(
-    coordinates: NDArray,
-    weights: NDArray = None,
+    coordinates: np.ndarray,
+    *,
+    weights: np.ndarray | None = None,
     axis: int = 2,
     flip: bool = False,
     eigenvector_index: int = 0,
-) -> NDArray:
+) -> np.ndarray:
     """
-    Calculate a rotation matrix that aligns the principal axis of a point cloud
-    with a specified coordinate axis.
+    Rotation aligning a point cloud's principal axis with a coordinate axis.
 
     Parameters
     ----------
-    coordinates : NDArray
-        Array of 3D coordinates with shape (n, 3) representing the point cloud.
-    weights : NDArray
-        Coordinate weighting factors with shape (n,).
+    coordinates : np.ndarray
+        Point cloud of shape ``(n, 3)``.
+    weights : np.ndarray, optional
+        Coordinate weighting factors of shape ``(n,)``.
     axis : int, optional
-        The target axis to align with, defaults to 2 (z-axis).
+        Target axis, 2 by default.
     flip : bool, optional
-        Whether to align with the negative direction of the axis, default is False.
+        Align with the negative direction of the axis.
     eigenvector_index : int, optional
-        Index of eigenvector to select, sorted by descending eigenvalues.
-        0 = largest eigenvalue (most variance), 1 = second largest, etc.
-        Default is 0 (primary principal component).
+        Eigenvector to align, sorted by descending eigenvalue. Defaults to 0.
 
     Returns
     -------
-    NDArray
-        3x3 rotation matrix that aligns the principal component of the
-        coordinates with the specified axis.
+    np.ndarray
+        Float64 rotation matrix of shape ``(3, 3)``.
+
+    Raises
+    ------
+    ValueError
+        If ``coordinates`` has the wrong shape or an index falls outside 0 to 2.
     """
     axis = int(axis)
     coordinates = np.asarray(coordinates)
-    alignment_axis = np.array(
-        [0 if i != axis else 1 for i in range(coordinates.shape[1])]
-    )
-    if flip:
-        alignment_axis *= -1
+    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
+        raise ValueError(f"Expected (n, 3) coordinates, got {coordinates.shape}.")
 
     ndim = coordinates.shape[1]
-    if eigenvector_index >= ndim:
-        raise ValueError(f"eigenvector_index has to be less than {ndim}.")
+    if not 0 <= axis < ndim:
+        raise ValueError(f"axis must be between 0 and {ndim - 1}.")
+    if not 0 <= eigenvector_index < ndim:
+        raise ValueError(f"eigenvector_index must be between 0 and {ndim - 1}.")
 
+    alignment_axis = np.zeros(ndim)
+    alignment_axis[axis] = -1 if flip else 1
     avg = np.average(coordinates, axis=0, weights=weights)
-    coordinates = coordinates - avg
-    cov_matrix = np.cov(coordinates.T, aweights=weights)
+    cov_matrix = np.cov((coordinates - avg).T, aweights=weights)
 
-    # Eigenvalues are already sorted in ascending order
-    eigenvalues, eigenvectors = np.linalg.eigh(cov_matrix)
-    eigenvector = eigenvectors[:, -(eigenvector_index + 1)]
-    return align_vectors(eigenvector, alignment_axis)
+    # eigh returns ascending eigenvalues, so index from the back
+    _, eigenvectors = np.linalg.eigh(cov_matrix)
+    return align_vectors(eigenvectors[:, -(eigenvector_index + 1)], alignment_axis)
+
+
+def _close_group(generators: list[np.ndarray]) -> np.ndarray:
+    """Close rotation matrices under products, identity first."""
+    elements = [np.eye(3)]
+    for element in elements:
+        for generator in generators:
+            product = element @ generator
+            distance = np.abs(np.asarray(elements) - product).max(axis=(1, 2))
+            if distance.min() > 1e-6:
+                elements.append(product)
+
+    return np.stack(elements)
 
 
 def get_symmetry_matrices(
-    symmetry_type: str, axis: Tuple[float] = (0, 0, 1)
-) -> NDArray:
+    symmetry: str, axis: tuple[float, ...] = (0, 0, 1)
+) -> np.ndarray:
     """
-    Get rotation matrices describing point group symmetries.
+    Get rotation matrices describing point group symmetries in RELION's setting.
 
     Parameters
     ----------
-    symmetry_type : str
-        Type of symmetry, supported are 'Cn' and 'Dn'.
-    axis : Tuple[float], optional
-        Symmetry axis as (x, y, z) vector, defaults to (0, 0, 1).
+    symmetry : str
+        Type of symmetry, case insensitive. Supported groups are cyclic
+        (``Cn``) about z, dihedral (``Dn``) with the n-fold on z and a 2-fold
+        on x, tetrahedral (``T``), octahedral (``O``), and icosahedral
+        (``I1`` to ``I4``, with ``I`` equal to ``I2``).
+    axis : tuple of float, optional
+        Direction the z axis of the setting is turned onto, as (x, y, z).
 
     Returns
     -------
-    NDArray
-        Array of rotation matrices with shape (n, 3, 3).
-
+    np.ndarray
+        Float64 rotation matrices of shape ``(n, 3, 3)``, identity first.
     """
-    axis = np.array(axis, dtype=np.float32)
-    axis = axis / np.linalg.norm(axis)
+    symmetry = symmetry.upper()
+    if symmetry == "I":
+        symmetry = "I2"
 
-    try:
-        n = int(symmetry_type[1:])
-    except IndexError:
-        n = 1
+    # Fold and axis of each generator, as RELION lists them.
+    generators = {
+        "T": [(3, (0, 0, 1)), (2, (0, 0.816496, 0.577350))],
+        "O": [(3, (0.5773502, 0.5773502, 0.5773502)), (4, (0, 0, 1))],
+        "I1": [
+            (2, (1, 0, 0)),
+            (5, (0.8506508, 0, -0.5257311)),
+            (3, (0.9341724, 0.3568221, 0)),
+        ],
+        "I2": [
+            (2, (0, 0, 1)),
+            (5, (0.525731114, 0, 0.850650807)),
+            (3, (0, 0.356822076, 0.934172364)),
+        ],
+        "I3": [
+            (5, (0, 0, 1)),
+            (2, (-0.5257311, 0, 0.8506508)),
+            (3, (-0.4911235, 0.3568221, 0.7946545)),
+        ],
+        "I4": [
+            (2, (0.5257311, 0, 0.8506508)),
+            (5, (0.8944272, 0, 0.4472136)),
+            (3, (0.4911235, 0.3568221, 0.7946545)),
+        ],
+    }
 
-    matrices = []
-    symmetry = symmetry_type.upper()[0]
-    if symmetry == "C":
-
-        for i in range(n):
-            angle = 2 * np.pi * i / n
-            R = Rotation.from_rotvec(angle * axis)
-            matrices.append(R.as_matrix().astype(np.float32))
-
-    elif symmetry == "D":
-        # First add the Cn rotations around main axis
-        matrices.extend(get_symmetry_matrices(f"C{n}", axis=axis))
-
-        # Then add n 180° rotations around perpendicular axes
-        _, _, vh = np.linalg.svd(axis.reshape(1, -1))
-
-        perp = vh[-1].astype(np.float32)
-        perp = perp / np.linalg.norm(perp)
-        for i in range(n):
-            angle = np.pi * i / n
-            R = Rotation.from_rotvec(angle * axis)
-
-            R_180 = Rotation.from_rotvec(np.pi * R.apply(perp))
-            matrices.append(R_180.as_matrix().astype(np.float32))
+    if symmetry in generators:
+        matrices = []
+        for fold, direction in generators[symmetry]:
+            direction = np.asarray(direction, dtype=np.float64)
+            direction = direction / np.linalg.norm(direction)
+            rotation = Rotation.from_rotvec(direction * 2 * np.pi / fold)
+            matrices.append(rotation.as_matrix())
+        group = Rotation.from_matrix(_close_group(matrices))
     else:
-        raise ValueError(f"Unsupported symmetry type: {symmetry_type}")
-    return np.array(matrices)
+        group = Rotation.create_group(symmetry, axis="Z")
 
-
-def _canonical_quaternion(quats: NDArray) -> NDArray:
-    """Flip quaternion sign so the largest-magnitude component is positive."""
-    idx = np.argmax(np.abs(quats), axis=-1)
-    signs = np.sign(np.take_along_axis(quats, idx[..., None], axis=-1))
-    signs[signs == 0] = 1
-    return quats * signs
+    # Conjugation needs the rotation that takes z to the axis as A @ z.
+    axis_rotation = Rotation.from_matrix(align_vectors((0, 0, 1), axis).T)
+    group = axis_rotation * group * axis_rotation.inv()
+    return group.as_matrix()
 
 
 def reduce_rotations_by_symmetry(
-    rotations: NDArray, symmetry: str = "C1", axis: Tuple[float] = (0, 0, 1)
-) -> NDArray:
+    rotations: np.ndarray, symmetry: str = "C1", *, axis: tuple[float, ...] = (0, 0, 1)
+) -> np.ndarray:
     """
     Reduce rotation matrices to a point-group fundamental domain.
 
-    Each rotation is kept only when it is the canonical (lexicographically
-    largest, sign-canonicalized quaternion) member of its own symmetry orbit
-    ``{S_k . R}``. The orbit uses left multiplicatin to align with the rotation
-    pulling convention, so orientations that produce the identical
-    rotatde density differ by ``R ~ S_k . R``.
+    Keeps the member of each orbit ``{S_k R}`` closest to a fixed rotation.
+    Left multiplication applies the symmetry in the template frame.
 
     Parameters
     ----------
-    rotations : NDArray
-        Rotation matrices with shape (n, 3, 3).
+    rotations : np.ndarray
+        Rotation matrices of shape ``(n, 3, 3)``.
     symmetry : str, optional
-        Point-group symmetry as 'C<n>' or 'D<n>', 'C1' by default.
-    axis : Tuple[float], optional
-        Symmetry axis as (x, y, z), defaults to (0, 0, 1).
+        Point-group symmetry accepted by :func:`get_symmetry_matrices`.
+    axis : tuple of float, optional
+        Symmetry axis as (x, y, z).
 
     Returns
     -------
-    NDArray
-        Rotation matrices with shape (m, 3, 3), m <= n.
+    np.ndarray
+        Rotation matrices of shape ``(m, 3, 3)``, m <= n.
     """
+    rotations = np.asarray(rotations)
     sym_ops = get_symmetry_matrices(symmetry, axis=axis)
     if sym_ops.shape[0] <= 1:
         return rotations
 
-    keep = []
-    for i in range(rotations.shape[0]):
-        orbit = _canonical_quaternion(
-            Rotation.from_matrix(sym_ops @ rotations[i]).as_quat()
-        )
-        order = np.lexsort(orbit.T[::-1])
-        # get_symmetry_matrices lists the identity first, so orbit element 0 is
-        # rotations[i] itself. Keep it when it holds the canonical value.
-        if np.allclose(orbit[0], orbit[order[-1]], atol=1e-6):
-            keep.append(i)
-    return rotations[keep]
+    # Unrelated to any symmetry axis, so orbit members only tie on the boundary.
+    reference = np.array([0.183, 0.417, 0.295, 0.841])
+    reference /= np.linalg.norm(reference)
+
+    # Any fixed row picks one member per orbit. A tie keeps both.
+    orbit = np.stack([Rotation.from_matrix(op @ rotations).as_quat() for op in sym_ops])
+    closeness = np.abs(orbit @ reference)
+
+    return rotations[closeness[0] >= closeness.max(axis=0) - 1e-6]
