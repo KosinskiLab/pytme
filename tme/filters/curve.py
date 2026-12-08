@@ -1,85 +1,62 @@
 """
-Curve maps a precomputed 1D radial profile onto an Fourier grid.
+Interpolate a 1D filter spectrum onto a Fourier grid.
 
-Copyright (c) 2024 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-from typing import Tuple, Dict
 from dataclasses import dataclass
 
 import numpy as np
 
-from ._utils import fftfreqn
-from ..types import BackendArray
-from ..backends import backend as be
 from .compose import ComposableFilter
+from .utils import frequency_magnitude
 
 __all__ = ["Curve"]
 
 
 @dataclass
 class Curve(ComposableFilter):
-    """Interpolate a 1D radial profile onto an nD Fourier grid."""
-
-    #: 1D radial profile from DC to Nyquist.
-    spectrum: BackendArray = None
-
-    def _evaluate(self, shape: Tuple[int, ...], **kwargs: Dict) -> Dict:
-        spectrum = be.to_numpy_array(self.spectrum)
-        bin_centers = fftfreqn(
-            shape=(spectrum.shape[0],),
-            sampling_rate=0.5,
-            compute_euclidean_norm=True,
-            shape_is_real_fourier=True,
-            fftshift=False,
-        )
-        ret = _interpolate_spectrum(
-            bin_centers=bin_centers,
-            spectrum=spectrum,
-            shape=shape,
-            shape_is_real_fourier=False,
-        )
-        return {"data": be.to_backend_array(ret), "shape": shape}
-
-
-def _interpolate_spectrum(
-    bin_centers: BackendArray,
-    spectrum: BackendArray,
-    shape: Tuple[int],
-    shape_is_real_fourier: bool = True,
-) -> BackendArray:
     """
-    Interpolate a 1D radial spectrum onto an nD frequency grid.
+    Interpolate a fixed 1D radial profile onto an nD Fourier grid.
 
     Parameters
     ----------
-    bin_centers : BackendArray
-        Frequency values corresponding to each spectrum entry.
-    spectrum : BackendArray
-        1D radial spectrum values.
-    shape : Tuple[int]
-        Shape of the output grid.
-    shape_is_real_fourier : bool, optional
-        Whether shape corresponds to a real Fourier transform.
+    spectrum : np.ndarray
+        1D radial profile from DC to Nyquist.
+    """
 
-    Returns
-    -------
-    BackendArray
-        The spectrum mapped onto the nD frequency grid.
+    spectrum: np.ndarray
+
+    def _evaluate(self, shape: tuple[int, ...], **kwargs: dict) -> dict:
+        spectrum = np.asarray(self.spectrum)
+
+        # Nyquist is 1, the frequency_magnitude below runs at a spacing of 0.5.
+        bin_centers = np.linspace(0, 1, spectrum.shape[0], dtype=np.float32)
+        data = _interpolate_spectrum(
+            bin_centers=bin_centers,
+            spectrum=spectrum,
+            shape=shape,
+        )
+        return {"data": data, "shape": shape}
+
+
+def _interpolate_spectrum(
+    bin_centers: np.ndarray,
+    spectrum: np.ndarray,
+    shape: tuple[int, ...],
+) -> np.ndarray:
+    """
+    Interpolate a 1D radial spectrum onto a frequency grid.
+
+    ``bin_centers`` are normalized to Nyquist at 1. The output is non-negative
+    and zero outside the bin range.
     """
     from scipy.interpolate import PchipInterpolator
 
-    grid = fftfreqn(
-        shape=shape,
-        sampling_rate=0.5,
-        compute_euclidean_norm=True,
-        shape_is_real_fourier=shape_is_real_fourier,
-        fftshift=False,
-    )
+    grid = frequency_magnitude(shape=shape, spacing=0.5)
 
-    # Shape-preserving interpolation with hard Nyquist cutoff
     interpolator = PchipInterpolator(bin_centers, spectrum, extrapolate=False)
     ret = interpolator(grid.ravel()).reshape(grid.shape)
     ret[np.isnan(ret)] = 0

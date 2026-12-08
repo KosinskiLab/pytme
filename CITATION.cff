@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+message: "If pytme helps your work, please cite the article below."
+title: pytme
+type: software
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/KosinskiLab/pytme"
+url: "https://kosinskilab.github.io/pytme/"
+authors:
+  - family-names: Maurer
+    given-names: Valentin J.
+preferred-citation:
+  type: article
+  title: "PyTME (Python Template Matching Engine): A fast, flexible, and multi-purpose template matching library for cryogenic electron microscopy data"
+  authors:
+    - family-names: Maurer
+      given-names: Valentin J.
+    - family-names: Siggel
+      given-names: Marc
+    - family-names: Kosinski
+      given-names: Jan
+  journal: SoftwareX
+  volume: 25
+  start: 101636
+  year: 2024
+  doi: 10.1016/j.softx.2024.101636
+references:
+  - type: article
+    title: "Constrained template matching using rejection sampling"
+    authors:
+      - family-names: Maurer
+        given-names: Valentin J.
+      - family-names: Grunwald
+        given-names: Lukas
+      - family-names: Kennes
+        given-names: Dante M.
+      - family-names: Dietrich
+        given-names: Lea
+      - family-names: Kosinski
+        given-names: Jan
+    journal: bioRxiv
+    year: 2025
+    doi: 10.1101/2025.06.10.658890

@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TiltSeries AreAnglesInverted="False" LevelAngleX="0.0" LevelAngleY="0.0">
+  <Angles>-54.000000
+-48.000000
+-42.000000
+-36.000000
+-30.000000
+-24.000000
+-18.000000
+-12.000000
+-6.000000
+0.000000
+6.000000
+12.000000
+18.000000
+24.000000
+30.000000
+36.000000
+42.000000
+48.000000
+54.000000</Angles>
+  <Dose>0.000000
+3.000000
+6.000000
+9.000000
+12.000000
+15.000000
+18.000000
+21.000000
+24.000000
+27.000000
+30.000000
+33.000000
+36.000000
+39.000000
+42.000000
+45.000000
+48.000000
+51.000000
+54.000000</Dose>
+  <UseTilt>True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True</UseTilt>
+  <AxisAngle>45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000
+45.000000</AxisAngle>
+  <CTF>
+    <Param Name="PhaseShift" Value="0.0" />
+    <Param Name="Amplitude" Value="0.07" />
+    <Param Name="Defocus" Value="3.0" />
+    <Param Name="Voltage" Value="300.0" />
+    <Param Name="Cs" Value="2.7" />
+    <Param Name="DefocusAngle" Value="0.0" />
+    <Param Name="DefocusDelta" Value="0.0" />
+    <Param Name="PixelSize" Value="4.0" />
+  </CTF>
+  <GridCTF>
+    <Node Value="3.000000" />
+    <Node Value="3.020000" />
+    <Node Value="3.040000" />
+    <Node Value="3.060000" />
+    <Node Value="3.080000" />
+    <Node Value="3.100000" />
+    <Node Value="3.120000" />
+    <Node Value="3.140000" />
+    <Node Value="3.160000" />
+    <Node Value="3.180000" />
+    <Node Value="3.200000" />
+    <Node Value="3.220000" />
+    <Node Value="3.240000" />
+    <Node Value="3.260000" />
+    <Node Value="3.280000" />
+    <Node Value="3.300000" />
+    <Node Value="3.320000" />
+    <Node Value="3.340000" />
+    <Node Value="3.360000" />
+  </GridCTF>
+  <GridCTFDefocusDelta>
+    <Node Value="0.800000" />
+    <Node Value="0.810000" />
+    <Node Value="0.820000" />
+    <Node Value="0.830000" />
+    <Node Value="0.840000" />
+    <Node Value="0.850000" />
+    <Node Value="0.860000" />
+    <Node Value="0.870000" />
+    <Node Value="0.880000" />
+    <Node Value="0.890000" />
+    <Node Value="0.900000" />
+    <Node Value="0.910000" />
+    <Node Value="0.920000" />
+    <Node Value="0.930000" />
+    <Node Value="0.940000" />
+    <Node Value="0.950000" />
+    <Node Value="0.960000" />
+    <Node Value="0.970000" />
+    <Node Value="0.980000" />
+  </GridCTFDefocusDelta>
+  <GridCTFPhase>
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+    <Node Value="0.000000" />
+  </GridCTFPhase>
+  <GridCTFDefocusAngle>
+    <Node Value="10.000000" />
+    <Node Value="14.000000" />
+    <Node Value="18.000000" />
+    <Node Value="22.000000" />
+    <Node Value="26.000000" />
+    <Node Value="30.000000" />
+    <Node Value="34.000000" />
+    <Node Value="38.000000" />
+    <Node Value="42.000000" />
+    <Node Value="46.000000" />
+    <Node Value="50.000000" />
+    <Node Value="54.000000" />
+    <Node Value="58.000000" />
+    <Node Value="62.000000" />
+    <Node Value="66.000000" />
+    <Node Value="70.000000" />
+    <Node Value="74.000000" />
+    <Node Value="78.000000" />
+    <Node Value="82.000000" />
+  </GridCTFDefocusAngle>
+</TiltSeries>

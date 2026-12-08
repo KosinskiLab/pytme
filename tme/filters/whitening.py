@@ -1,18 +1,18 @@
 """
-Estimate radial noise spectra for whitening.
+Estimate radial noise spectra for spectral whitening.
 
-Copyright (c) 2024 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
 import numpy as np
 
-from ._utils import radial_bins, fftfreqn
-from ..backends import backend as be
-from ..matching_utils import sliding_window_slices
+from ..io.tilts import TiltGeometry
+from ..utils.tile import tile
+from .utils import frequency_magnitude
 
-__all__ = ["estimate_radial_noise_spectrum"]
+__all__ = ["whitening_curve"]
 
 
 def _hann_window(shape: tuple[int, ...]) -> np.ndarray:
@@ -39,7 +39,7 @@ def _mean_log_periodogram(
     window = _hann_window((length,) * data.ndim)
     window_power = float((window**2).sum())
 
-    slices = list(sliding_window_slices(data.shape, length, step))
+    slices = tile(data.shape, (length,) * data.ndim, (step,) * data.ndim, aligned=True)
     if max_patches and len(slices) > max_patches:
         rng = np.random.default_rng(42)
         index = rng.choice(len(slices), int(max_patches), replace=False)
@@ -49,7 +49,6 @@ def _mean_log_periodogram(
 
     logs, variances = [], []
     for sl in slices:
-        # Stream memmap
         patch = np.asarray(data[sl], dtype=np.float32)
         patch = patch - patch.mean()
         rfft = np.fft.rfftn(patch * window)
@@ -74,10 +73,10 @@ def _mean_log_periodogram(
 def _weighted_log_radial(
     mean_log: np.ndarray,
     weight: np.ndarray,
+    shape: tuple[int, ...],
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Weighted radial average of the log periodogram, debiased by the Euler-Mascheroni
-    constant and exponentiated back to a linear power estimate.
+    Weighted linear radial average of the log periodogram.
 
     Returns ``(q, profile)`` with ``q`` the frequency of each shell in cycles per
     sample, 0.5 at Nyquist, and ``profile`` the per shell power, ``nan`` in shells
@@ -85,32 +84,22 @@ def _weighted_log_radial(
     """
     from scipy import ndimage
 
-    shape = mean_log.shape
-    nb = shape[-1]
-    if len(shape) > 1:
-        nb = max(max(shape[:-1]) // 2 + 1, nb)
-
-    freqs = fftfreqn(
-        shape=shape,
-        sampling_rate=1.0,
-        compute_euclidean_norm=True,
-        shape_is_real_fourier=True,
-        fftshift=False,
-    )
+    nb = max(shape) // 2 + 1
+    freqs = frequency_magnitude(shape=shape, spacing=1.0, real=True)
     shells_per_cycle = 2 * (nb - 1)
     bin_centers = np.arange(nb) / shells_per_cycle
     shells = np.floor(freqs * shells_per_cycle + 0.5).astype(int)
 
-    # Naming the shells in index zeros out entries past the inscribed Nyquist sphere.
+    # Passing index ignores shells beyond Nyquist.
     idx = np.arange(nb)
     wsum = ndimage.sum(weight, labels=shells, index=idx)
     wlog = ndimage.sum(weight * mean_log, labels=shells, index=idx)
-
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = wlog / wsum
+
+    # Debias by Euler-Mascheroni and exponentiate to linear power estimate.
     profile = np.exp(mean + np.euler_gamma)
     profile[wsum == 0] = np.nan
-
     return bin_centers.astype(np.float32), profile
 
 
@@ -134,79 +123,60 @@ def _smooth_profile(q: np.ndarray, profile: np.ndarray) -> np.ndarray:
 
 def _sampling_weight(
     patch_shape: tuple[int, ...],
-    angles: tuple[float, ...],
-    opening_axis: int,
-    tilt_axis: int,
+    geometry: "TiltGeometry",
 ) -> np.ndarray:
-    """Continuous per voxel Fourier sampling weight from the tilt geometry.
-
-    Reuses :py:class:`tme.filters.wedge.WedgeReconstructed` to build a graded
-    tilt sampling wedge with no dose or CTF weighting. The weight is normalized
-    to a maximum of one, and voxels below a small floor are set to zero. Returned
-    in reduced rfft shape.
-    """
+    """Binary wedge of ``geometry`` on the ``rfftn`` grid of ``patch_shape``."""
     from .wedge import WedgeReconstructed
 
-    angles = np.asarray(angles, dtype=np.float32)
-    wedge = WedgeReconstructed(
-        angles=angles,
-        opening_axis=opening_axis,
-        tilt_axis=tilt_axis,
-        weight_wedge=False,
-        create_continuous_wedge=len(angles) == 2,
-    )
-    ret = wedge(shape=patch_shape, return_real_fourier=True)
-    weight = be.to_numpy_array(ret["data"]).astype(np.float32)
-    weight = np.clip(weight / max(float(weight.max()), 1e-12), 0.0, 1.0)
-    weight[weight < 1e-2] = 0.0
-    return weight
+    wedge = WedgeReconstructed(geometry=geometry, weight_type="binary")
+    ret = wedge(shape=patch_shape, real=True)
+    return np.asarray(ret["data"], dtype=np.float32)
 
 
-def estimate_radial_noise_spectrum(
+def whitening_curve(
     data: np.ndarray,
-    angles: tuple[float, ...] = None,
-    opening_axis: int = 2,
-    tilt_axis: int = 0,
+    *,
+    geometry: "TiltGeometry | None" = None,
     patch_size: int = 64,
     overlap: float = 0.5,
     reject_frac: float = 0.10,
     max_patches: int = 1024,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Estimate a radial whitening profile.
+) -> np.ndarray:
+    """
+    Estimate a radial whitening profile from overlapping windowed patches.
 
-    The noise power spectrum is estimated over overlapping windowed patches. When
-    ``angles`` are given (a tomogram), the radial average is restricted to the
-    Fourier region the tilt geometry sampled, so the estimate is not biased by
-    the missing wedge. Without ``angles`` all sampled frequencies contribute
-    equally, giving a plain whitening spectrum for regular data.
+    With a ``geometry`` the radial average is restricted to the Fourier region
+    the tilts sampled.
 
     Parameters
     ----------
     data : np.ndarray
-        Real space array to estimate from. May be memory mapped; patches are
-        streamed so the full array is never realized.
-    angles : tuple of float, optional
-        Tilt angles in degrees. When None no wedge weighting is applied.
-    opening_axis, tilt_axis : int
-        Wedge geometry, following the :py:class:`tme.filters.wedge.Wedge`
-        convention. Only used when ``angles`` are given.
-    patch_size : int
-        Edge length of the cubic estimation box, clamped to the array.
-    overlap : float
+        Real space array, may be memory mapped.
+    geometry : TiltGeometry, optional
+        Acquisition geometry. None applies no wedge weighting.
+    patch_size : int, default 64
+        Edge length of the hypercubic patch, clamped to the array and rounded
+        down to even.
+    overlap : float, default 0.5
         Fractional overlap between patches.
-    reject_frac : float
-        Fraction of the highest variance patches to reject.
-    max_patches : int
-        Upper bound on the number of patches. Patches are drawn at random from
-        the full set when it is exceeded.
+    reject_frac : float, default 0.10
+        Fraction of the highest variance patches to reject, applied from 10
+        patches on.
+    max_patches : int, default 1024
+        Maximum patch count, drawn at random when exceeded. 0 uses all.
 
     Returns
     -------
     np.ndarray
         The whitening profile ``1 / sqrt(power)`` with the DC term set to zero and
-        normalized to a maximum of one, over equal shells from DC to Nyquist. This
-        is the abscissa :py:class:`tme.filters.Curve` rebuilds from the profile
-        length, so it can be handed to it directly.
+        normalized to a maximum of one, over equal shells from DC to Nyquist.
+
+    Raises
+    ------
+    ValueError
+        If the effective ``patch_size`` is below 8.
+    RuntimeError
+        If no patches remain for the estimate.
     """
     patch_size = min(int(patch_size), *data.shape)
     patch_size -= patch_size % 2
@@ -217,13 +187,13 @@ def estimate_radial_noise_spectrum(
         data, patch_size, overlap, reject_frac, max_patches
     )
 
-    if angles is None:
+    patch_shape = (int(patch_size),) * data.ndim
+    if geometry is None:
         weight = np.ones_like(mean_log)
     else:
-        patch_shape = (int(patch_size),) * data.ndim
-        weight = _sampling_weight(patch_shape, angles, opening_axis, tilt_axis)
+        weight = _sampling_weight(patch_shape, geometry)
 
-    q, profile = _weighted_log_radial(mean_log, weight)
+    q, profile = _weighted_log_radial(mean_log, weight, patch_shape)
 
     model = _smooth_profile(q, profile)
     w = np.where(model > 0, 1.0 / np.sqrt(model), 0.0)

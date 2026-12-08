@@ -1,123 +1,131 @@
 """
-Compute the normal vector field imposed by a triangular mesh
-using the signed distance function on voxel grids.
+Normal vector field imposed by a triangular mesh.
 
-Copyright (c) 2025 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-from typing import Tuple, Optional, Literal
+from typing import Any, Literal
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from scipy.ndimage import gaussian_filter
 from scipy.spatial import KDTree
 
-from ..types import NDArray
-from ..backends import backend as be
-from ..matching_utils import split_shape
+from ..core.edt import distance_transform
+from .mesh import _require_open3d
+from .tile import tile
 
 __all__ = ["compute_normal_field"]
 
+# Higher auto tune levels are not worth the compile time here.
+_distance_transform = jax.jit(
+    distance_transform, compiler_options={"xla_gpu_autotune_level": 0}
+)
+
 
 def _get_query_indices_band(
-    mesh,
-    shape,
-    offset,
-    voxel_size,
-    height,
-    max_length=512,
-):
-    import open3d as o3d
+    mesh: Any,
+    shape: tuple[int, ...] | np.ndarray,
+    offset: np.ndarray,
+    spacing: float,
+    height: int,
+    max_length: int = 512,
+) -> np.ndarray:
+    """Voxel indices within ``height`` voxels of the mesh surface."""
+    o3d = _require_open3d()
 
-    grid = o3d.geometry.VoxelGrid.create_from_triangle_mesh(mesh, voxel_size)
-    origin = np.round(np.asarray(grid.origin) / voxel_size).astype(int)
+    grid = o3d.geometry.VoxelGrid.create_from_triangle_mesh(mesh, spacing)
+    origin = np.round(np.asarray(grid.origin) / spacing).astype(int)
 
-    surf_idx = np.array([v.grid_index for v in grid.get_voxels()])
+    voxels = grid.get_voxels()
+    if len(voxels) == 0:
+        return np.empty((0, 3), dtype=np.int32)
+
+    surf_idx = np.array([v.grid_index for v in voxels])
     np.add(surf_idx, origin, out=surf_idx)
     np.subtract(surf_idx, offset, out=surf_idx)
-    surf_idx = be.to_backend_array(surf_idx, be._int)
 
     query_indices = []
-    splits = {i: max(1, int(np.ceil(shape[i] / max_length))) for i in range(3)}
-    for slices in split_shape(tuple(shape), splits):
+    shape = np.asarray(shape, dtype=int)
+
+    size = tuple(-(-int(n) // -(-int(n) // max_length)) for n in shape)
+    for slices in tile(tuple(int(x) for x in shape), size, aligned=True):
         starts = np.array([s.start for s in slices])
         stops = np.array([s.stop for s in slices])
-        pad_starts = tuple(int(x) for x in np.maximum(0, starts - height))
-        pad_stops = tuple(int(x) for x in np.minimum(shape, stops + height))
+        pad_starts = np.maximum(0, starts - height)
+        pad_stops = np.minimum(shape, stops + height)
 
-        valid = (
-            be.sum(
-                be.multiply(
-                    surf_idx >= be.to_backend_array(pad_starts),
-                    surf_idx < be.to_backend_array(pad_stops),
-                ),
-                axis=1,
-            )
-            == surf_idx.shape[1]
+        valid = np.all(
+            (surf_idx >= pad_starts) & (surf_idx < pad_stops),
+            axis=1,
         )
-
-        if be.sum(valid) == 0:
+        if not valid.any():
             continue
 
-        valid_idx = be.subtract(surf_idx[valid], be.to_backend_array(pad_starts))
-        vol_shape = tuple(int(y - x) for x, y in zip(pad_starts, pad_stops))
+        vol = np.zeros(tuple(pad_stops - pad_starts), dtype=bool)
+        vol[tuple((surf_idx[valid] - pad_starts).T)] = True
+        dist = _distance_transform(jnp.asarray(vol))
 
-        vol = be.zeros(vol_shape, dtype=bool)
-        vol = be.at(vol, tuple(valid_idx.T), True)
-        dist = be.distance_transform_edt(~vol)
-
-        inner_starts = tuple(int(x) for x in np.subtract(starts, pad_starts))
-        inner_stops = tuple(int(x) for x in np.subtract(stops, pad_starts))
-        inner_slices = tuple(slice(inner_starts[i], inner_stops[i]) for i in range(3))
-
-        mask = dist[inner_slices] <= height
-        if be.sum(mask) > 0:
-            indices = be.stack(be.where(mask)).T
-            indices = be.add(indices, be.to_backend_array(starts))
-            query_indices.append(be.to_numpy_array(indices).astype(np.int32))
-        vol, dist = None, None
+        inner = tuple(
+            slice(a, b) for a, b in zip(starts - pad_starts, stops - pad_starts)
+        )
+        mask = np.asarray(dist[inner] <= height)
+        if mask.any():
+            indices = np.stack(np.where(mask), axis=1) + starts
+            query_indices.append(indices.astype(np.int32))
 
     if not query_indices:
         return np.empty((0, 3), dtype=np.int32)
     return np.concatenate(query_indices, axis=0, dtype=np.int32)
 
 
-def _build_scene(mesh):
-    import open3d as o3d
+def _build_scene(mesh: Any):
+    o3d = _require_open3d()
 
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
     return scene
 
 
+def _barycentric_normals(
+    mesh: Any, triangle_ids: np.ndarray, uvs: np.ndarray
+) -> np.ndarray:
+    """Vertex normals of the hit triangles, interpolated at the hit point."""
+    triangles = np.asarray(mesh.triangles)
+    vertex_normals = np.asarray(mesh.vertex_normals)
+    vn = vertex_normals[triangles[triangle_ids]]
+
+    w = 1.0 - uvs[:, 0] - uvs[:, 1]
+    return (
+        w[:, None] * vn[:, 0] + uvs[:, 0, None] * vn[:, 1] + uvs[:, 1, None] * vn[:, 2]
+    )
+
+
 def _compute_distance_volume(
-    mesh,
-    shape,
-    offset,
-    voxel_size,
-    height=None,
-    trust_vertex_normals=False,
-    scene=None,
-):
-    import open3d as o3d
+    mesh: Any,
+    shape: tuple[int, ...] | np.ndarray,
+    offset: np.ndarray,
+    spacing: float,
+    height: int,
+    trust_vertex_normals: bool = False,
+    scene: Any = None,
+) -> np.ndarray:
+    """Signed distance to ``mesh`` on the voxel grid, in real-space units."""
+    o3d = _require_open3d()
 
-    if height is not None:
-        query_indices = _get_query_indices_band(
-            mesh,
-            shape,
-            offset,
-            height=height + 4,
-            voxel_size=voxel_size,
-        )
-    else:
-        idx = np.meshgrid(*[np.arange(x) for x in shape], indexing="ij")
-        query_indices = np.stack([x.ravel() for x in idx], axis=1, dtype=np.int32)
+    query_indices = _get_query_indices_band(
+        mesh, shape, offset, spacing=spacing, height=height + 4
+    )
 
+    shape = tuple(int(x) for x in shape)
     if len(query_indices) == 0:
         return np.full(shape, 1e8, dtype=np.float32)
 
-    voxel_centers = (query_indices + offset + 0.5) * voxel_size
+    # Voxel i is centred at i * spacing, as in Density and marching cubes.
+    voxel_centers = (query_indices + offset) * spacing
 
     if scene is None:
         scene = _build_scene(mesh)
@@ -126,93 +134,65 @@ def _compute_distance_volume(
     if not trust_vertex_normals:
         distances = scene.compute_signed_distance(query_tensor).numpy()
     else:
-        triangles = np.asarray(mesh.triangles)
-        vertex_normals = np.asarray(mesh.vertex_normals)
-
+        # Open meshes have no inside, so the winding number sign is meaningless.
+        # Membrane segmentations are open, so the sign comes from vertex normals.
         result = scene.compute_closest_points(query_tensor)
         closest_points = result["points"].numpy()
-        tri_idx = result["primitive_ids"].numpy()
-        uvs = result["primitive_uvs"].numpy()
-
-        v0, v1, v2 = triangles[tri_idx].T
-        w = 1.0 - uvs[:, 0] - uvs[:, 1]
-        ref_normals = (
-            w[:, None] * vertex_normals[v0]
-            + uvs[:, 0:1] * vertex_normals[v1]
-            + uvs[:, 1:2] * vertex_normals[v2]
+        ref_normals = _barycentric_normals(
+            mesh, result["primitive_ids"].numpy(), result["primitive_uvs"].numpy()
         )
 
         direction = voxel_centers - closest_points
         distances = np.linalg.norm(direction, axis=1).astype(np.float32)
         distances *= np.where(np.einsum("ij,ij->i", direction, ref_normals) < 0, -1, 1)
 
-    # edt = np.zeros(shape, dtype=np.float32)
     edt = np.full(shape, 5 * np.abs(distances).max(), dtype=np.float32)
     edt[tuple(query_indices.T)] = distances
-
-    # if height is not None:
-    #     computed = np.zeros(shape, dtype=bool)
-    #     computed[tuple(query_indices.T)] = True
-
-    #     dist_from_band, nearest_idx = be.distance_transform_edt(
-    #         ~computed, return_distances=True, return_indices=True
-    #     )
-    #     fill = ~computed & (dist_from_band <= 5 * height)
-    #     nearest_vals = edt[tuple(nearest_idx[:, fill])]
-    #     edt[fill] = (
-    #         nearest_vals
-    #         + np.sign(nearest_vals) * dist_from_band[fill] * voxel_size
-    #     )
-
     return edt
 
 
 def _replace_medial_axis_normals(
-    mesh, voxel_indices, normals, norms, sdf_values, voxel_size, scene=None
-):
-    """Replace unreliable SDF gradient normals near the medial axis with the
-    barycentric interpolation of the closest-triangle vertex normals,
-    sign-adjusted by the SDF value to match the active sign convention."""
-    import open3d as o3d
+    mesh: Any,
+    voxel_indices: np.ndarray,
+    normals: np.ndarray,
+    norms: np.ndarray,
+    sdf_values: np.ndarray,
+    spacing: float,
+    scene: Any,
+) -> np.ndarray:
+    """Replace SDF gradient normals that are near the medial axis."""
+    o3d = _require_open3d()
 
-    unreliable = norms.ravel() < 0.3 * voxel_size
+    unreliable = norms.ravel() < 0.3 * spacing
     if not np.any(unreliable):
         return normals
 
-    centers = (voxel_indices[unreliable] + 0.5) * voxel_size
-    if scene is None:
-        scene = _build_scene(mesh)
-
+    centers = voxel_indices[unreliable] * spacing
     result = scene.compute_closest_points(o3d.core.Tensor(centers.astype(np.float32)))
-    triangle_ids = result["primitive_ids"].numpy()
-    uvs = result["primitive_uvs"].numpy()
-
-    triangles = np.asarray(mesh.triangles)
-    vertex_normals = np.asarray(mesh.vertex_normals)
-    vn = vertex_normals[triangles[triangle_ids]]
-
-    w0 = 1.0 - uvs[:, 0] - uvs[:, 1]
-    direction = (
-        w0[:, None] * vn[:, 0] + uvs[:, 0, None] * vn[:, 1] + uvs[:, 1, None] * vn[:, 2]
+    direction = _barycentric_normals(
+        mesh, result["primitive_ids"].numpy(), result["primitive_uvs"].numpy()
     )
     direction /= np.linalg.norm(direction, axis=1, keepdims=True) + 1e-10
-    direction *= np.where(sdf_values[unreliable] >= 0, 1, -1)[:, None]
+
+    displacement = centers - result["points"].numpy()
+    alignment = np.einsum("ij,ij->i", displacement, direction)
+    direction *= np.where(alignment * sdf_values[unreliable] < 0, -1, 1)[:, None]
+
     normals[unreliable] = direction
     return normals
 
 
 def _filter_boundary_artifacts(
-    mesh,
-    valid_indices,
-    voxel_size,
-    normal_cutoff,
-    _bary_eps=1e-2,
-    level=0.0,
-    scene=None,
-):
-    """Reject voxels whose closest mesh point lies on a boundary/edge vertex
-    and whose surface distance differs from level by more than normal cutoff voxels"""
-    import open3d as o3d
+    mesh: Any,
+    valid_indices: np.ndarray,
+    spacing: float,
+    normal_cutoff: float,
+    _bary_eps: float = 1e-2,
+    level: float = 0.0,
+    scene: Any = None,
+) -> np.ndarray:
+    """Keep mask over ``valid_indices``, rejecting open-boundary artifacts."""
+    o3d = _require_open3d()
 
     edges = np.asarray(mesh.get_non_manifold_edges(allow_boundary_edges=False))
     if len(edges) == 0:
@@ -235,7 +215,7 @@ def _filter_boundary_artifacts(
     if scene is None:
         scene = _build_scene(mesh)
 
-    voxel_centers = (valid_indices + 0.5) * voxel_size
+    voxel_centers = valid_indices * spacing
     result = scene.compute_closest_points(
         o3d.core.Tensor(voxel_centers.astype(np.float32))
     )
@@ -246,6 +226,8 @@ def _filter_boundary_artifacts(
     u, v = uvs[:, 0], uvs[:, 1]
     w = 1.0 - u - v
 
+    # A hit lies on edge (0,1) when the coordinate of the opposite vertex 2
+    # vanishes, hence the roll relative to the vertex ordering below.
     bary_opposite = np.stack([v, u, w], axis=1)
     on_edge = np.any((bary_opposite < _bary_eps) & edge_mask[tri_idx], axis=1)
 
@@ -257,13 +239,12 @@ def _filter_boundary_artifacts(
 
     on_boundary = on_edge | on_vertex
     dist = np.linalg.norm(voxel_centers - closest_points, axis=1)
-    return ~(on_boundary & (np.abs(dist - level) > normal_cutoff * voxel_size))
+    return ~(on_boundary & (np.abs(dist - level) > normal_cutoff * spacing))
 
 
-def _erode_mesh_boundary(mesh, min_distance):
-    """Remove boundary triangles until all open edges have receded by
-    at least *min_distance* (real-space units) from the original boundary."""
-    import open3d as o3d
+def _erode_mesh_boundary(mesh: Any, min_distance: float):
+    """Erode open boundaries by ``min_distance`` real-space units."""
+    o3d = _require_open3d()
 
     edges = np.asarray(mesh.get_non_manifold_edges(allow_boundary_edges=False))
     if len(edges) == 0:
@@ -278,78 +259,81 @@ def _erode_mesh_boundary(mesh, min_distance):
 
         boundary_ids = np.unique(edges)
         dists, _ = tree.query(np.asarray(mesh.vertices)[boundary_ids])
-        erode_ids = set(boundary_ids[dists < min_distance].tolist())
-        if not erode_ids:
+        erode_ids = boundary_ids[dists < min_distance]
+        if not len(erode_ids):
             break
 
         triangles = np.asarray(mesh.triangles)
-        erode_arr = np.fromiter(erode_ids, dtype=triangles.dtype, count=len(erode_ids))
-        keep = ~np.isin(triangles, erode_arr).any(axis=1)
+        keep = ~np.isin(triangles, erode_ids).any(axis=1)
         if not keep.any():
             break
 
-        mesh.triangles = o3d.utility.Vector3iVector(triangles[keep])
+        mesh.triangles = o3d.utility.Vector3iVector(
+            np.ascontiguousarray(triangles[keep], dtype=np.int32)
+        )
         mesh.remove_unreferenced_vertices()
 
     return mesh
 
 
 def compute_normal_field(
-    mesh,
-    voxel_size: float,
+    mesh: Any,
+    spacing: float,
     height: int,
-    shape: Optional[Tuple[int, int, int]] = None,
-    offset: Optional[Tuple[int, int, int]] = None,
-    normal_offset: Optional[float] = None,
+    shape: tuple[int, int, int] | None = None,
+    offset: tuple[int, int, int] | None = None,
+    normal_offset: float | None = None,
     mode: Literal[
         "outward", "inward", "natural", "outside_only", "inside_only"
     ] = "outward",
     trust_vertex_normals: bool = True,
-    normal_cutoff: Optional[float] = 0,
-    boundary_cutoff: Optional[float] = None,
-) -> Tuple[NDArray, NDArray]:
+    normal_cutoff: float | None = 0,
+    boundary_cutoff: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """
-    Compute normal vector field from a triangle mesh using SDF gradients.
+    Normal vector field from a triangle mesh, via SDF gradients.
 
     Parameters
     ----------
     mesh : open3d.geometry.TriangleMesh or str
-        Input mesh in real-space coordinates, or path to a mesh file.
-    voxel_size : float
+        Mesh in real-space coordinates, or a path to a mesh file.
+    spacing : float
         Voxel size in real-space units.
     height : int
-        Maximum distance from mesh surface in voxel units.
+        Maximum distance from the mesh surface, in voxels.
     shape : tuple of int, optional
-        Region of interest shape in voxels. Derived from mesh bounds if None.
+        Region of interest shape in voxels, derived from the mesh bounds if None.
     offset : tuple of int, optional
-        Region of interest offset in voxels. Derived from mesh bounds if None.
-    normal_offset : tuple of float, optional
-        Translate all vertices offset times their corresponding normal vector.
-    mode : {"outward", "inward", "natural", "outside_only", "inside_only"}
-        Controls which voxels to include and normal orientation.
-    trust_vertex_normals : bool
-        Use vertex normals to determine SDF sign convention.
+        Region of interest offset in voxels, derived from the mesh bounds if None.
+    normal_offset : float, optional
+        Center the band this many voxels along the normal from the surface.
+    mode : {'outward', 'inward', 'natural', 'outside_only', 'inside_only'}, optional
+        Which voxels to include and how to orient their normals. 'natural' points
+        normals away from the surface on both sides, the others use one global
+        direction. Defaults to 'outward'.
+    trust_vertex_normals : bool, optional
+        Take the SDF sign from the vertex normals instead of the winding number,
+        as open meshes require. Defaults to True.
     normal_cutoff : float, optional
-        Reject voxels on boundary edges/vertices farther than this many
-        voxels from the surface. None disables filtering.
+        Reject voxels whose closest point is a boundary edge or vertex and that lie
+        further than this many voxels from the surface. None disables the filter.
+        Defaults to 0.
     boundary_cutoff : float, optional
-        Erode open mesh boundaries by this many voxels before computing
-        the normal field. None disables erosion.
+        Erode open mesh boundaries by this many voxels first. None disables it.
 
     Returns
     -------
-    voxel_indices : ndarray, shape (n, 3)
-        Voxel indices where normals are defined.
-    normals : ndarray, shape (n, 3)
-        Unit normal vectors at each voxel.
+    voxel_indices : np.ndarray
+        Global voxel indices where normals are defined, with shape ``(n, 3)``.
+    normals : np.ndarray
+        Unit normals with shape ``(n, 3)``.
+
+    Raises
+    ------
+    ImportError
+        If open3d is not installed.
     """
-    try:
-        import open3d as o3d
-    except ImportError:
-        raise ImportError(
-            "open3d is required for mesh-based orientation constraints. "
-            "Install it with: pip install pytme['mesh']"
-        ) from None
+    o3d = _require_open3d()
 
     if isinstance(mesh, str):
         mesh = o3d.io.read_triangle_mesh(mesh)
@@ -359,43 +343,44 @@ def compute_normal_field(
         mesh.compute_vertex_normals()
 
     _offset = 0.0 if normal_offset is None else normal_offset
-    shift = _offset * voxel_size
+    shift = _offset * spacing
     band_pad = int(np.ceil(abs(_offset)))
 
     if offset is None:
         mesh_min = np.asarray(mesh.get_axis_aligned_bounding_box().min_bound)
-        offset = np.floor(mesh_min / voxel_size).astype(int) - height - band_pad
+        offset = np.floor(mesh_min / spacing).astype(int) - height - band_pad
 
-    # o3d's mesh.translate function, appears to be broken on some systems
+    # o3d's mesh.translate appears to be broken on some systems
     offset = np.asarray(offset)
     mesh.vertices = o3d.utility.Vector3dVector(
-        np.asarray(mesh.vertices) - np.multiply(offset, voxel_size)
+        np.ascontiguousarray(
+            np.asarray(mesh.vertices) - np.multiply(offset, spacing), dtype=np.float64
+        )
     )
 
     if shape is None:
         mesh_max = np.asarray(mesh.get_axis_aligned_bounding_box().max_bound)
-        shape = np.ceil(mesh_max / voxel_size).astype(int) + height + band_pad + 8
+        shape = np.ceil(mesh_max / spacing).astype(int) + height + band_pad + 8
 
     if boundary_cutoff is not None:
-        mesh = _erode_mesh_boundary(mesh, boundary_cutoff * voxel_size)
+        mesh = _erode_mesh_boundary(mesh, boundary_cutoff * spacing)
 
     scene = _build_scene(mesh)
-
     shape = np.asarray(shape)
     sdf_volume = _compute_distance_volume(
         mesh,
         shape,
         np.zeros(3, dtype=int),
-        voxel_size,
+        spacing,
         height=height + band_pad,
         trust_vertex_normals=trust_vertex_normals,
         scene=scene,
     )
-    threshold = height * voxel_size
 
-    valid = np.abs(sdf_volume - shift) <= threshold
+    valid = np.abs(sdf_volume - shift) <= height * spacing
+    # Voxels on the surface count as outside, so the two halves cover the band.
     if mode == "outside_only":
-        valid &= sdf_volume > shift
+        valid &= sdf_volume >= shift
     elif mode == "inside_only":
         valid &= sdf_volume < shift
 
@@ -404,13 +389,14 @@ def compute_normal_field(
         keep = _filter_boundary_artifacts(
             mesh,
             valid_indices,
-            voxel_size,
+            spacing,
             normal_cutoff,
             level=abs(shift),
             scene=scene,
         )
         valid[tuple(valid_indices[~keep].T)] = False
 
+    # The SDF grows away from the surface, so its gradient points outward
     normals = np.stack(
         [
             gaussian_filter(
@@ -426,7 +412,7 @@ def compute_normal_field(
     voxel_indices = np.argwhere(valid)
     sdf_valid = sdf_volume[valid]
     normals = _replace_medial_axis_normals(
-        mesh, voxel_indices, normals, norms, sdf_valid, voxel_size, scene=scene
+        mesh, voxel_indices, normals, norms, sdf_valid, spacing, scene=scene
     )
     if mode == "natural":
         normals[sdf_valid < shift] *= -1

@@ -1,241 +1,118 @@
 """
-Implements class BandPass and BandPassReconstructed.
+Bandpass filters, per tilt and reconstructed.
 
-Copyright (c) 2024 European Molecular Biology Laboratory
+Copyright (c) 2026 European Molecular Biology Laboratory
 
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-from math import log
-from typing import Tuple, Union, Optional
-from pydantic.dataclasses import dataclass
+from dataclasses import dataclass
+from functools import partial
+from typing import ClassVar
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from jax import Array
 
-from ..types import BackendArray
-from ..backends import backend as be
+from ..io.tilts import TiltGeometry
 from .compose import ComposableFilter
-from ._utils import pad_to_length, frequency_grid_at_angle, fftfreqn
+from .utils import (
+    _require_geometry,
+    _require_isotropic,
+    squared_frequencies,
+    tilt_plane,
+)
 
 __all__ = ["BandPass", "BandPassReconstructed"]
 
 
-@dataclass(config=dict(extra="allow"))
-class BandPass(ComposableFilter):
-    """
-    Generate per-tilt Bandpass filter.
-
-    Examples
-    --------
-
-    The following creates an instance of :py:class:`BandPass`
-
-    >>> from tme.filters import BandPass
-    >>> bpf_instance = BandPass(
-    >>>     angles=(-70, 0, 30),
-    >>>     lowpass=30,
-    >>>     sampling_rate=10
-    >>> )
-
-    Differently from :py:class:`tme.filters.BandPassReconstructed`, the filter
-    masks are intended to be used in subsequent reconstruction using
-    :py:class:`tme.filters.ReconstructFromTilt`.
-
-    The ``opening_axis``, ``tilt_axis`` and ``angles`` parameter are used
-    to determine the correct frequencies for non-cubical input shapes. The
-    ``shape`` argument contains the shape of the reconstruction.
-
-    >>> ret = bpf_instance(shape=(50,50,25), return_real_fourier=False)
-    >>> mask = ret["data"]
-    >>> mask.shape # 3, 50, 50
-    >>> import matplotlib.pyplot as plt
-    >>> fix, ax = plt.subplots(nrows=1, ncols=3)
-    >>> _ = [ax[i].imshow(mask[i]) for i in range(mask.shape[0])]
-    >>> plt.show()
-
-    """
-
-    #: The lowpass cutoff, defaults to None.
-    lowpass: Optional[float] = None
-    #: The highpass cutoff, defaults to None.
-    highpass: Optional[float] = None
-    #: The sampling rate, defaults to 1 Ångstrom / voxel.
-    sampling_rate: Union[Tuple[float, ...], float] = 1
-    #: Whether to use Gaussian bandpass filter, defaults to True.
-    use_gaussian: bool = True
-    #: The tilt angles in degrees.
-    angles: Tuple[float, ...] = None
-    #: Axis the plane is tilted over, defaults to 0 (x).
-    tilt_axis: int = 0
-    #: The projection axis, defaults to 2 (z).
-    opening_axis: int = 2
-
-    def _evaluate(self, shape: Tuple[int, ...], **kwargs):
-        """
-        Returns a Bandpass stack of chosen parameters with DC component in the center.
-        """
-        func = discrete_bandpass
-        if kwargs.get("use_gaussian"):
-            func = gaussian_bandpass
-
-        angles = np.atleast_1d(kwargs["angles"])
-        _lowpass = pad_to_length(kwargs["lowpass"], angles.size)
-        _highpass = pad_to_length(kwargs["highpass"], angles.size)
-
-        masks = []
-        for index, angle in enumerate(angles):
-            frequency_grid = frequency_grid_at_angle(
-                shape=shape,
-                tilt_axis=kwargs["tilt_axis"],
-                opening_axis=kwargs["opening_axis"],
-                angle=angle,
-                sampling_rate=1,
-            )
-            kwargs["lowpass"] = _lowpass[index]
-            kwargs["highpass"] = _highpass[index]
-            mask = func(grid=frequency_grid, **kwargs)
-            masks.append(be.to_backend_array(mask[None]))
-        return {"data": be.concatenate(masks, axis=0), "shape": shape}
-
-
-@dataclass(config=dict(extra="allow"))
+@dataclass
 class BandPassReconstructed(ComposableFilter):
     """
-    Generate Bandpass filter for reconstructions.
-
-    Examples
-    --------
-    The following creates an instance of :py:class:`BandPassReconstructed`
-
-    >>> from tme.filters import BandPassReconstructed
-    >>> bpf_instance = BandPassReconstructed(
-    >>>     lowpass=30,
-    >>>     sampling_rate=10
-    >>> )
-
-    We can use its call method to create filters of given shape
-
-    >>> import matplotlib.pyplot as plt
-    >>> ret = bpf_instance(shape=(50,50))
-
-    The ``data`` key of the returned dictionary contains the corresponding
-    Fourier filter mask. The DC component is located at the origin.
-
-    >>> plt.imshow(ret["data"])
-    >>> plt.show()
-    """
-
-    #: The lowpass cutoff, defaults to None.
-    lowpass: Optional[float] = None
-    #: The highpass cutoff, defaults to None.
-    highpass: Optional[float] = None
-    #: The sampling rate, defaults to 1 Ångstrom / voxel.
-    sampling_rate: Union[Tuple[float, ...], float] = 1
-    #: Whether to use Gaussian bandpass filter, defaults to True.
-    use_gaussian: bool = True
-
-    def _evaluate(self, shape: Tuple[int, ...], **kwargs):
-        func = discrete_bandpass
-        if kwargs.get("use_gaussian"):
-            func = gaussian_bandpass
-
-        grid = fftfreqn(
-            shape=shape,
-            sampling_rate=1,
-            shape_is_real_fourier=False,
-            compute_euclidean_norm=True,
-            fftshift=False,
-        )
-        ret = be.to_backend_array(func(grid=grid, **kwargs))
-        return {"data": ret, "shape": shape}
-
-
-def discrete_bandpass(
-    grid: BackendArray,
-    lowpass: float,
-    highpass: float,
-    sampling_rate: Tuple[float],
-    **kwargs,
-) -> BackendArray:
-    """
-    Generate a bandpass filter using discrete frequency cutoffs.
+    Continuous bandpass filter on the full Fourier grid of ``shape``.
 
     Parameters
     ----------
-    grid : BackendArray
-        Frequencies in Fourier space.
-    lowpass : float
-        The lowpass cutoff in spatial units of sampling rate.
-    highpass : float
-        The highpass cutoff in spatial units of sampling rate.
-    sampling_rate : float
-        The sampling rate in Fourier space.
-    **kwargs : dict
-        Additional keyword arguments.
-
-    Returns
-    -------
-    BackendArray
-        The bandpass filter in Fourier space.
-    """
-    grid = be.to_backend_array(grid, be._float)
-    sampling_rate = be.to_backend_array(sampling_rate)
-
-    highcut = grid.max()
-    if lowpass is not None:
-        highcut = be.max(sampling_rate / lowpass)
-
-    lowcut = 0
-    if highpass is not None:
-        lowcut = be.max(sampling_rate / highpass)
-    return (grid <= highcut) & (grid >= lowcut)
-
-
-def gaussian_bandpass(
-    grid: BackendArray,
-    lowpass: float = None,
-    highpass: float = None,
-    sampling_rate: float = 1,
-    **kwargs,
-) -> BackendArray:
-    """
-    Generate a bandpass filter using Gaussians.
-
-    Parameters
-    ----------
-    grid : BackendArray
-        Frequency grid in Fourier space.
     lowpass : float, optional
-        The lowpass cutoff in units of sampling rate, defaults to None.
+        Resolution in Å above which frequencies are removed.
     highpass : float, optional
-        The highpass cutoff in units of sampling rate, defaults to None.
-    sampling_rate : float, optional
-        The sampling rate in Fourier space, defaults to one.
-    **kwargs : dict
-        Additional keyword arguments.
-
-    Returns
-    -------
-    BackendArray
-        The bandpass filter in Fourier space.
+        Resolution in Å below which frequencies are removed.
+    spacing : float or tuple of float, optional
+        Spacing in Å per voxel.
+    edge_width : float, optional
+        Width of the cosine transition as a fraction of Nyquist.
     """
-    grid = be.to_backend_array(grid, be._float)
-    grid = -be.square(grid, out=grid)
 
-    upper_sampling = float(np.max(sampling_rate))
+    lowpass: float | None = None
+    highpass: float | None = None
+    spacing: tuple[float, ...] | float = 1
+    edge_width: float = 0.1
 
-    filters = []
-    for cutoff, invert in ((lowpass, False), (highpass, True)):
-        if cutoff is None:
-            continue
-        denom = (upper_sampling / float(cutoff)) ** 2 / log(2)
-        f = be.exp(grid / denom)
-        filters.append(be.subtract(1, f, out=f) if invert else f)
+    free_fields: ClassVar[tuple[str, ...]] = ("lowpass", "highpass")
 
-    if not filters:
-        return be.full(grid.shape, fill_value=1, dtype=be._float)
+    def _evaluate(self, shape: tuple[int, ...], params: dict, **kwargs):
+        highcut, lowcut = _cutoffs(
+            params.get("lowpass", self.lowpass),
+            params.get("highpass", self.highpass),
+            self.spacing,
+        )
+        squared = squared_frequencies(shape)
+        mask = _band(squared, highcut, lowcut, float(self.edge_width) * 0.5)
+        return {"data": mask, "shape": shape}
 
-    result = filters[0]
-    for f in filters[1:]:
-        result = be.multiply(result, f, out=result)
-    return result
+
+@dataclass
+class BandPass(BandPassReconstructed):
+    """
+    Broadcast one bandpass mask across the tilt planes.
+
+    Parameters
+    ----------
+    geometry : TiltGeometry
+        Acquisition geometry.
+    """
+
+    geometry: "TiltGeometry | None" = None
+    layout = "tilt_stack"
+
+    def _evaluate(self, shape: tuple[int, ...], params: dict, **kwargs):
+        geometry = _require_geometry(self.geometry, type(self))
+        plane = tilt_plane(shape, geometry.beam_axis)
+        mask = super()._evaluate(plane, params)["data"]
+        n_tilts = geometry.n_tilts
+        return {"data": jnp.broadcast_to(mask, (n_tilts, *plane)), "shape": shape}
+
+
+def _cutoffs(
+    lowpass: float | None, highpass: float | None, spacing: tuple | float
+) -> tuple[float | None, float]:
+    """Cutoffs in cycles per voxel, the upper one None for no lowpass."""
+    spacing = _require_isotropic(spacing, "bandpass")
+
+    # Divided on the host so the float32 cutoff is the rounded float64 quotient.
+    highcut = None if lowpass is None else spacing / lowpass
+    lowcut = 0.0 if highpass is None else spacing / highpass
+    return highcut, lowcut
+
+
+@partial(jax.jit, static_argnames=("width",))
+def _band(
+    squared: tuple[np.ndarray, ...], highcut: float | None, lowcut: float, width: float
+) -> Array:
+    """
+    Bandpass with a raised-cosine transition of width ``width``.
+
+    Sum the squared frequencies over the axes to get the squared magnitude.
+    If ``highcut`` is None, use the grid's maximum frequency magnitude.
+    """
+    grid = jnp.sqrt(sum(squared))
+    if highcut is None:
+        highcut = grid.max()
+
+    distance = jnp.maximum(jnp.maximum(grid - highcut, lowcut - grid), 0)
+    if width <= 0:
+        return (distance == 0).astype(jnp.float32)
+
+    distance = jnp.minimum(distance / width, 1)
+    return jnp.cos(jnp.pi * distance) * 0.5 + 0.5

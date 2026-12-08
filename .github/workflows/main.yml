@@ -1,138 +1,136 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
-    branches:
-      - main
-  release:
-    types: [created]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: '3.11'
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    container:
-      image: python:3.11.5
-      options: --shm-size=8gb
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # JAX's native Windows CPU wheels are experimental.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest"]'
+          || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Build Package
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build
-
-      - name: Install built wheel
-        run: python -m pip install dist/*.whl
-
-      - name: Upload Distribution as Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          name: dist
-          path: dist/*
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Test with pytest
+      - name: Install Open3D system libraries
+        if: runner.os == 'Linux'
         run: |
-          pip install pytest pytest-cov
-          ulimit -n 4096
-          pytest -vvv
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1
+
+      - name: Add Git Bash to PATH
+        if: runner.os == 'Windows'
+        run: Join-Path $env:ProgramFiles 'Git\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install and test dependencies
+        run: python -m pip install ".[test,images,mesh]"
+
+      - name: Run tests
+        env:
+          PYTME_NO_COMPILE: ${{ runner.os == 'Windows' && '1' || '' }}
+          PYTEST_ADDOPTS: ${{ runner.os == 'Linux' && '-v -o faulthandler_timeout=120' || '' }}
+        run: python -u -m pytest -ra --durations=10
+
+  package:
+    name: Lint and build package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install build tools
+        run: python -m pip install build ruff twine
+
+      - name: Lint with Ruff
+        run: python -m ruff check .
+
+      - name: Build and validate distributions
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+          python -m pip install dist/*.whl
+
+      - name: Check the installed CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          pytme --version
+          pytme --help
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: dist/
+          retention-days: 7
 
   docs:
+    name: Build documentation
     runs-on: ubuntu-latest
-    container:
-      image: python:3.11.5
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Install dependencies
-        run: |
-          python -mpip install .
-          python -mpip install \
-            Sphinx \
-            pydata-sphinx-theme \
-            sphinx_design \
-            numpydoc \
-            sphinx_copybutton \
-            sphinx-tabs \
-            matplotlib \
-            sphinxcontrib-youtube
+      - name: Install documentation dependencies
+        run: python -m pip install ".[docs]"
 
-      - name: Sphinx build
-        run: |
-          sphinx-build doc _build
+      - name: Build Sphinx HTML
+        run: python -m sphinx -b html -W docs docs/_build/html
 
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: docs/_build/html
+
+  deploy:
+    name: Publish documentation
+    if: github.ref == 'refs/heads/main'
+    needs: [test, package, docs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v3
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: _build/
-          force_orphan: true
-
-  pypi_release:
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build package
-        run: python -m build --sdist
-
-      # - name: Publish to PyPI
-      #   if: success()
-      #   env:
-      #     TWINE_USERNAME: __token__
-      #     TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-      #   run: |
-      #     twine upload dist/*
-
-  docker:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push Docker image on push
-        if: github.event_name == 'push'
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./docker/Dockerfile_GPU
-          push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/pytme:latest
-
-      - name: Build and push Docker image on release
-        if: github.event_name == 'release'
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./docker/Dockerfile_GPU
-          push: true
-          tags: ${{ secrets.DOCKERHUB_USERNAME }}/pytme:${{ github.event.release.tag_name }}
+        id: deployment
+        uses: actions/deploy-pages@v4

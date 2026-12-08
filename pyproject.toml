@@ -1,104 +1,86 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pytme"
-version = "0.3.6"
+version = "1.0.0"
 description = "Python Template Matching Engine"
 readme = "README.md"
-license = "GPL-2.0-only"
-authors = [
-    { name = "Valentin Maurer", email = "valentin.maurer@embl-hamburg.de" },
+requires-python = ">=3.11"
+authors = [{ name = "Valentin Maurer", email = "valentin.maurer@embl-hamburg.de" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+    "cryo-EM",
+    "cryo-ET",
+    "structural biology",
+    "template matching",
+    "particle picking",
+    "tomography",
 ]
-requires-python = ">=3.11,<4.0"
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+
 dependencies = [
-    "mrcfile>=1.4.3",
-    "numpy>=1.22.2",
-    "scipy>=1.9.1",
-    "pyfftw>=0.13.1",
-    "PyYAML>=6.0",
-    "scikit-image>=0.21.0",
-    "scikit-learn>=1.2.1",
-    "pybind11",
-    "psutil",
     "h5py",
-    "importlib-resources",
-    "joblib",
-    "pydantic",
-]
-
-[project.optional-dependencies]
-cupy = ["cupy-cuda12x>=13.0", "voltools"]
-cupy-cu12 = ["cupy-cuda12x>=13.0", "voltools"]
-cupy-cu13 = ["cupy-cuda13x>=13.6", "voltools"]
-
-pytorch = ["torch", "torchvision"]
-
-jax = ["jax<0.11", "jaxlib<0.11"]
-jax-cu12 = ["jax[cuda12]<0.11"]
-jax-cu13 = ["jax[cuda13]<0.11"]
-
-mlx = ["mlx; sys_platform == 'darwin' and platform_machine == 'arm64'"]
-
-mesh = ["open3d"]
-
-gui = [
-    "napari[pyqt5]>=0.5,<0.7",
-    "magicgui>=0.8",
-    "pandas",
-    "matplotlib",
+    "jax>=0.9,<0.11",
+    "mrcfile>=1.4.3",
+    "numpy",
+    "optax",
+    "scipy",
 ]
 
 [project.urls]
-Homepage = "https://github.com/KosinskiLab/pyTME"
+Homepage = "https://github.com/KosinskiLab/pytme"
+Documentation = "https://kosinskilab.github.io/pytme/"
+Repository = "https://github.com/KosinskiLab/pytme"
+Issues = "https://github.com/KosinskiLab/pytme/issues"
+
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]>=0.9,<0.11"]
+cuda13 = ["jax[cuda13]>=0.9,<0.11"]
+docs = ["sphinx>=8,<10", "sphinxawesome-theme>=6,<7", "sphinx-design>=0.6,<1", "numpydoc>=1.8"]
+images = ["imageio", "tifffile"]
+mesh = ["open3d", "scikit-image"]
+test = ["pytest"]
 
 [project.scripts]
-# Primary entry point
-pytme = "tme.scripts.cli:main"
+pytme = "tme.cli.main:main"
+pytme-build = "tme._ffi.build:main"
 
-# Legacy aliases (deprecated, emit FutureWarning)
-match_template = "tme.scripts.cli:match_template_deprecated"
-estimate_memory_usage = "tme.scripts.cli:estimate_memory_usage_deprecated"
-preprocessor_gui = "tme.scripts.cli:preprocessor_gui_deprecated"
-preprocess = "tme.scripts.cli:preprocess_deprecated"
-postprocess = "tme.scripts.cli:postprocess_deprecated"
-pytme_runner = "tme.scripts.cli:pytme_runner_deprecated"
+[tool.setuptools.packages.find]
+include = ["tme*"]
+exclude = ["tme._testing*"]
 
-[tool.poetry]
-packages = [{ include = "tme" }]
-include = ["tme/external/**/*", "tme/data/**/*"]
+[tool.setuptools.package-data]
+tme = [
+    "_ffi/*.cc",
+    "_ffi/*.h",
+    "cli/banners.txt",
+]
 
-[tool.poetry.group.dev.dependencies]
-pytest = ">=6.2.5"
+[tool.ruff]
+target-version = "py311"
 
-[tool.poetry.build]
-script = "build_extensions.py"
-generate-setup-file = true
+[tool.ruff.lint]
+# Subsets of B, ANN and PLR, the only ones that need no ignore list.
+select = ["ANN001", "B006", "B008", "E", "F", "I", "PLR1722", "RUF013", "RUF022", "SIM102", "UP"]
+ignore = [
+    "E501", # line-too-long
+    "E741", # ambiguous-variable-name
+]
 
-[build-system]
-requires = ["poetry-core>=2.0", "setuptools", "pybind11", "numpy"]
-build-backend = "poetry.core.masonry.api"
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN001"]
+"docs/**" = ["ANN001"]
 
 [tool.pytest.ini_options]
-addopts = [
-    "--cov=tme",
-    "--cov-report=html",
-    "--import-mode=importlib",
-]
 testpaths = ["tests"]
-
-[tool.coverage.run]
-source = ["tme"]
-omit = ["*/tests/*"]
-
-[tool.coverage.report]
-exclude_lines = [
-    "pragma: no cover",
-    "def __repr__",
-    "raise AssertionError",
-    "raise NotImplementedError",
-    "if __name__ == .__main__.:",
-    "if TYPE_CHECKING:",
-    "if typing.TYPE_CHECKING:",
-    "@abstractmethod",
-]
-precision = 2
-show_missing = true
-skip_covered = false
+markers = ["slow: extended checks with faster coverage of the core behavior"]

@@ -1,151 +1,132 @@
-import pytest
-import numpy as np
+"""
+Tests for the filter utilities.
 
-from tme.filters._utils import (
-    fftfreqn,
-    shift_fourier,
-    compute_fourier_shape,
+Copyright (c) 2026 European Molecular Biology Laboratory
+
+Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
+"""
+
+import numpy as np
+import pytest
+
+from tme.filters.bandpass import BandPassReconstructed
+from tme.filters.ctf import CTF, CTFReconstructed
+from tme.filters.utils import (
+    _require_isotropic,
     crop_real_fourier,
-    compute_tilt_shape,
-    frequency_grid_at_angle,
-    create_reconstruction_filter,
+    frequencies,
+    frequency_magnitude,
     pad_to_length,
+    tilt_plane,
 )
+from tme.io.tilts import TiltGeometry
+
+_Z = TiltGeometry((0.0,), tilt_axis="y", beam="z")
 
 
 class TestPreprocessUtils:
-    @pytest.mark.parametrize("reduce_dim", (False, True))
-    @pytest.mark.parametrize("shape", ((10,), (10, 15), (10, 15, 30)))
-    def test_compute_tilt_shape(self, shape, reduce_dim):
-        tilt_shape = compute_tilt_shape(
-            shape=shape, opening_axis=0, reduce_dim=reduce_dim
-        )
-        if reduce_dim:
-            assert len(tilt_shape) == len(shape) - 1
-        else:
-            assert len(tilt_shape) == len(shape)
-            assert tilt_shape[0] == 1
-
-    @pytest.mark.parametrize("shape", ((10, 15, 30),))
-    @pytest.mark.parametrize("sampling_rate", (0.5, 1, 2))
-    @pytest.mark.parametrize("angle", (-5, 0, 5))
-    @pytest.mark.parametrize("wedge", ((0, 1), (1, 0)))
-    def test_frequency_grid_at_angle(self, shape, sampling_rate, angle, wedge):
-        opening, tilt = wedge
-        fgrid = frequency_grid_at_angle(
-            shape=shape,
-            angle=angle,
-            sampling_rate=sampling_rate,
-            opening_axis=opening,
-            tilt_axis=tilt,
-        )
-        tilt_shape = compute_tilt_shape(shape, opening_axis=opening, reduce_dim=True)
-        assert fgrid.shape == tuple(tilt_shape)
-        assert fgrid.max() <= np.sqrt(1 / sampling_rate * len(shape))
-
-    def test_frequency_grid_at_angle_edge_cases(self):
-        """Test edge cases: missing axes and uniform shapes."""
-        shape = (10, 15, 20)
-        # Missing axes should fall back to fftfreqn
-        grid = frequency_grid_at_angle(shape, 5, 1.0, opening_axis=None, tilt_axis=0)
-        assert grid.shape == shape
-
-        # Uniform shape should also use fftfreqn fallback
-        grid = frequency_grid_at_angle(
-            (10, 10, 10), 5, 1.0, opening_axis=2, tilt_axis=0
-        )
-        assert grid.shape == (10, 10)
-
-    @pytest.mark.parametrize("shape", ((15, 15, 15), (31, 31, 31), (64, 64, 64)))
-    @pytest.mark.parametrize("sampling_rate", (0.5, 1, 2))
-    @pytest.mark.parametrize("angle", (-5, 0, 5))
-    def test_freqgrid_comparison(self, shape, sampling_rate, angle):
-        grid = frequency_grid_at_angle(
-            shape=shape,
-            angle=angle,
-            sampling_rate=sampling_rate,
-            opening_axis=2,
-            tilt_axis=0,
-        )
-        grid2 = fftfreqn(
-            shape=shape[1:], sampling_rate=sampling_rate, compute_euclidean_norm=True
-        )
-        # These should be equal for cubical input shapes
-        assert np.allclose(grid, grid2)
-
-    @pytest.mark.parametrize("n", [10, 100, 1000])
-    @pytest.mark.parametrize("sampling_rate", range(1, 4))
-    def test_fftfreqn(self, n, sampling_rate):
-        assert np.allclose(
-            fftfreqn(
-                shape=(n,),
-                sampling_rate=sampling_rate,
-                compute_euclidean_norm=True,
-                fftshift=True,
-            ),
-            np.abs(np.fft.ifftshift(np.fft.fftfreq(n=n, d=sampling_rate))),
-        )
-        assert np.allclose(
-            fftfreqn(
-                shape=(n,),
-                sampling_rate=sampling_rate,
-                compute_euclidean_norm=True,
-                fftshift=False,
-            ),
-            np.abs(np.fft.fftfreq(n=n, d=sampling_rate)),
-        )
-
-    def test_fftfreqn_real_fourier(self):
-        shape = (10, 15, 8)
-        grid = fftfreqn(shape, 2.0, shape_is_real_fourier=True, fftshift=False)
-        assert grid.shape == (len(shape), *shape)
-
-    def test_fftfreqn_sparse(self):
-        grids = fftfreqn((10, 15), 1.0, return_sparse_grid=True)
-        assert isinstance(grids, list) and len(grids) == 2
+    @pytest.mark.parametrize("beam_axis", (0, 1, 2))
+    def test_tilt_plane_drops_the_beam_axis(self, beam_axis):
+        shape = (10, 15, 30)
+        expected = tuple(x for i, x in enumerate(shape) if i != beam_axis)
+        assert tilt_plane(shape, beam_axis) == expected
 
     @pytest.mark.parametrize("shape", ((10,), (10, 15), (10, 15, 30)))
     def test_crop_real_fourier(self, shape):
         data = np.random.rand(*shape)
         data_crop = crop_real_fourier(data)
-        assert data_crop.shape == tuple(compute_fourier_shape(data.shape, False))
+        assert data_crop.shape == np.fft.rfftn(data).shape
 
-    @pytest.mark.parametrize("real", (False, True))
-    @pytest.mark.parametrize("shape", ((10,), (10, 15), (10, 15, 30)))
-    def test_compute_fourier_shape(self, shape, real: bool):
-        data = np.random.rand(*shape)
-        func = np.fft.rfftn if real else np.fft.fftn
-        assert func(data).shape == tuple(compute_fourier_shape(data.shape, not real))
+    @pytest.mark.parametrize("value", [1, 2.7, None, [4.0]])
+    def test_pad_to_length_broadcasts_a_single_value(self, value):
+        result = pad_to_length(value, 5)
+        assert len(result) == 5
+        assert len(set(result.tolist())) == 1
 
-    @pytest.mark.parametrize("real_fourier", (False, True))
-    def test_shift_fourier(self, real_fourier):
-        data = np.random.rand(10, 15)
-        shifted = shift_fourier(data, shape_is_real_fourier=real_fourier)
-        assert shifted.shape == data.shape
+    def test_pad_to_length_preserves_full_input(self):
+        result = pad_to_length([1.0, 2.0, 3.0], 3)
+        assert result.tolist() == [1.0, 2.0, 3.0]
+
+    @pytest.mark.parametrize("n,length", [(5, 10), (3, 10), (12, 10), (2, 5)])
+    def test_pad_to_length_rejects_partial_input(self, n, length):
+        with pytest.raises(ValueError):
+            pad_to_length(np.arange(n, dtype=float), length)
+
+
+class TestRequireIsotropic:
+    @pytest.mark.parametrize(
+        "spacing", [2.0, (2.0,), (2.0, 2.0, 2.0), (1.7, 1.7000000476837158, 1.7)]
+    )
+    def test_isotropic_spacing_becomes_scalar(self, spacing):
+        assert _require_isotropic(spacing, "X") == pytest.approx(
+            np.atleast_1d(spacing)[0]
+        )
+
+    @pytest.mark.parametrize("spacing", [(2.0, 2.0, 2.02), (1.0, 1.0, 2.0), (2.0, 4.0)])
+    def test_anisotropic_spacing_rejected(self, spacing):
+        with pytest.raises(ValueError):
+            _require_isotropic(spacing, "SomeFilter")
+
+
+class TestFiltersRefuseAnisotropy:
+    ANISOTROPIC = (2.0, 4.0, 2.0)
 
     @pytest.mark.parametrize(
-        "filter_type", ["ram-lak", "ramp-cont", "shepp-logan", "cosine", "hamming"]
+        "name,build",
+        [
+            ("CTF", lambda spacing: CTF(defocus=(3e4,), spacing=spacing, geometry=_Z)),
+            (
+                "CTFReconstructed",
+                lambda spacing: CTFReconstructed(
+                    defocus=(3e4,), spacing=spacing, geometry=_Z
+                ),
+            ),
+            (
+                "bandpass",
+                lambda spacing: BandPassReconstructed(lowpass=20.0, spacing=spacing),
+            ),
+        ],
+        ids=["CTF", "CTFReconstructed", "BandPassReconstructed"],
     )
-    def test_create_reconstruction_filter(self, filter_type):
-        filt = create_reconstruction_filter((32, 32), filter_type, fftshift=True)
-        assert filt.shape == (32, 32) and np.all(np.isfinite(filt))
+    def test_anisotropic_spacing_rejected(self, name, build):
+        with pytest.raises(ValueError):
+            build(self.ANISOTROPIC)(shape=(16, 16, 16))
 
-    def test_create_reconstruction_filter_ramp_with_angles(self):
-        angles = np.array([-60, -30, 0, 30, 60])
-        filt = create_reconstruction_filter(
-            (32,), "ramp", tilt_angles=angles, fftshift=True
-        )
-        assert filt.shape == (32,) and np.max(filt) <= 1.0
+    def test_relion_dose_weighting_accepts_anisotropy(self):
+        from tme.filters.wedge import Wedge
+        from tme.io.tilts import TiltGeometry
 
-    def test_create_reconstruction_filter_errors(self):
-        with pytest.raises(ValueError, match="tilt angles"):
-            create_reconstruction_filter((32,), "ramp")
+        geometry = TiltGeometry((-30.0, 0.0, 30.0), tilt_axis="y", beam="z")
 
-        with pytest.raises(ValueError, match="Unsupported"):
-            create_reconstruction_filter((32,), "invalid")
+        def at(spacing):
+            return Wedge(
+                geometry=geometry,
+                weight_type="relion",
+                weights=(10.0, 20.0, 30.0),
+                spacing=spacing,
+            )(shape=(16, 16, 16))["data"]
 
-    @pytest.mark.parametrize("arr,length", [(1, 10), (2, 4)])
-    def test_pad_to_length(self, arr, length):
-        result = pad_to_length(arr, length)
-        expected_len = length // np.atleast_1d(arr).size
-        assert len(result) == expected_len
+        isotropic = at((2.0, 2.0, 2.0))
+        anisotropic = at(self.ANISOTROPIC)
+        assert not np.allclose(np.asarray(isotropic), np.asarray(anisotropic))
+
+
+@pytest.mark.parametrize(
+    "n,spacing",
+    [(n, spacing) for n in (10, 100, 1000) for spacing in (1, 2, 3)]
+    + [(64, 1.0), (32, 2.62), (37, 1.7), (24, 4.0)],
+)
+def test_frequencies_are_numpys_fftfreq(n, spacing):
+    expected = np.fft.fftfreq(n, d=spacing)
+    got = frequencies((n,), spacing=spacing)[0]
+    np.testing.assert_allclose(got, expected, atol=1e-7)
+
+    norm = frequency_magnitude((n,), spacing=spacing)
+    np.testing.assert_allclose(norm, np.abs(expected), atol=1e-7)
+
+
+@pytest.mark.parametrize("n", [16, 17, 31, 64])
+@pytest.mark.parametrize("spacing", [1.0, 2.62])
+def test_real_frequencies_are_numpys_rfftfreq(n, spacing):
+    got = frequencies((5, n), spacing=spacing, real=True)[-1].ravel()
+    np.testing.assert_allclose(got, np.fft.rfftfreq(n, d=spacing), atol=1e-7)
