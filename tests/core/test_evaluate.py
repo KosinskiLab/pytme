@@ -35,7 +35,13 @@ from tme.core.evaluate.spatial import (
     score_at,
     score_map,
 )
-from tme.core.fourier import inverse_scale, irfftn_at, phase_ramp, rfftn_at
+from tme.core.fourier import (
+    correlate_at,
+    inverse_scale,
+    irfftn_at,
+    phase_ramp,
+    rfftn_at,
+)
 from tme.core.geometry import Geometry, next_fast_len
 from tme.core.match import match_single
 from tme.core.reducer import max_over_rotations
@@ -618,10 +624,7 @@ class TestHeldScale:
             for i in _static_pairings(ms, spec.data.shape):
                 k, j = ms.pairing[i]
                 term = ms.template_terms[k](rendered, n_obs)
-                loop[i] = irfftn_at(
-                    jnp.conj(rfftn_at(term, geom.fast_shape)) * held.terms[j],
-                    geom.fast_shape,
-                )
+                (loop[i],) = correlate_at(term, (held.terms[j],), geom.fast_shape)
             want = crop(ms.scale(tuple(loop), n_obs), geom)
             np.testing.assert_allclose(held.scale, want, rtol=1e-4)
 

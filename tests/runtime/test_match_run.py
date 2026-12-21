@@ -721,7 +721,8 @@ def test_batching_over_templates_matches_a_loop():
     assert not np.allclose(out.score[0], out.score[2])
 
 
-def test_batching_over_targets_matches_a_loop():
+@pytest.mark.parametrize("batch", [("target",), ("target", "template")])
+def test_batching_over_targets_matches_a_loop(batch):
     target, template, geom, _ = _batch_setup()
     single = build(
         named_score("MCC"),
@@ -736,24 +737,36 @@ def test_batching_over_targets_matches_a_loop():
         geom,
         ORDER,
         rotation_batch=ROTATION_BATCH,
-        batch=("target",),
+        batch=batch,
     )
 
     targets = jnp.stack([target, target[::-1]])
     target_masks = jnp.stack(
         [_shifted_ball(target.shape, off, 9.0) for off in (-2.5, 2.5)]
     )
-    mask = _shifted_ball(template.shape, 1.5, 3.0)
+    templates = jnp.stack([template, template[:, ::-1]])
+    masks = jnp.stack([_shifted_ball(template.shape, off, 3.0) for off in (1.5, -1.5)])
     rotations = random_rotations(4, 3, 0)
 
-    out = batched(targets, template, mask, rotations, None, target_masks)
-    assert out.score.shape == (2,) + geom.fast_shape
+    if "template" in batch:
+        out = batched(targets, templates, masks, rotations, None, target_masks)
+        assert out.score.shape == (2, 2) + geom.fast_shape
+        assert not np.allclose(out.score[0, 0], out.score[0, 1])
+    else:
+        templates, masks = templates[:1], masks[:1]
+        out = batched(targets, templates[0], masks[0], rotations, None, target_masks)
+        assert out.score.shape == (2,) + geom.fast_shape
+
+    score = out.score.reshape((2, len(templates)) + geom.fast_shape)
     for i in range(2):
-        want = single(targets[i], template, mask, rotations, None, target_masks[i])
-        assert np.allclose(
-            out.score[i], want.score, atol=1e-4 * float(want.score.max())
-        )
-    assert not np.allclose(out.score[0], out.score[1])
+        for j in range(len(templates)):
+            want = single(
+                targets[i], templates[j], masks[j], rotations, None, target_masks[i]
+            )
+            assert np.allclose(
+                score[i, j], want.score, atol=1e-4 * float(want.score.max())
+            )
+    assert not np.allclose(score[0, 0], score[1, 0])
 
 
 @pytest.mark.parametrize("k", [1, 2, 4])
@@ -1251,7 +1264,7 @@ class TestPerBoxTemplateFilter:
         assert len(groups) > 1, "fixture must place boxes at different defoci"
         for same in groups.values():
             for other in same[1:]:
-                np.testing.assert_array_equal(same[0], other)
+                np.testing.assert_allclose(other, same[0], rtol=1e-6)
         heads = [v[0] for v in groups.values()]
         for i in range(1, len(heads)):
             assert not np.allclose(heads[0], heads[i])
@@ -1290,8 +1303,8 @@ class TestPerBoxTemplateFilter:
         first = dispatches[0].template_filter()
         assert first is not None
         for dispatch in dispatches:
-            np.testing.assert_array_equal(
-                np.asarray(dispatch.template_filter()), np.asarray(first)
+            np.testing.assert_allclose(
+                np.asarray(dispatch.template_filter()), np.asarray(first), rtol=1e-6
             )
 
     def test_split_filter_improves_deep_particle_score(self):

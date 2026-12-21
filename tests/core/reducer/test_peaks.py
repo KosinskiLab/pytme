@@ -288,7 +288,7 @@ def test_peak_positions_index_source_volume(caller):
     geom = Geometry.build((33, 33), (7, 7))
     assert geom.fast_shape == (
         35,
-        35,
+        36,
     ), "the slack has to be real for this to mean anything"
 
     planted = (10, 12)

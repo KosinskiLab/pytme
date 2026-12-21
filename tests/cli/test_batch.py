@@ -875,7 +875,7 @@ def test_dry_run_skips_finished_unless_forced(tmp_path, force):
     backend = batch.ExecutionBackend(script_dir=scripts, dry_run=True, force=force)
     ((status, message),) = backend.submit_jobs(tasks)
 
-    assert status == ("submitted" if force else "skipped")
+    assert status == ("sent" if force else "skipped")
     assert list(scripts.iterdir()) == ([scripts / "pytme_TS_037.sh"] if force else [])
     if not force:
         assert "force" in message
@@ -893,7 +893,7 @@ def test_auto_uses_first_available_scheduler(monkeypatch, available, expected):
 
 
 @pytest.mark.parametrize("launcher, ok", [(("echo", "ran"), True), (("false",), False)])
-def test_local_run_executes_and_keeps_logs(tmp_path, monkeypatch, launcher, ok):
+def test_shell_runs_the_script(tmp_path, monkeypatch, launcher, ok):
     _dataset(tmp_path)
     tasks, _ = _matching_tasks(tmp_path, ["-i", _template(tmp_path), "-a", "7"])
     monkeypatch.setattr(batch.Task, "launcher", property(lambda self: launcher))
@@ -901,12 +901,9 @@ def test_local_run_executes_and_keeps_logs(tmp_path, monkeypatch, launcher, ok):
 
     ((status, message),) = backend.submit_jobs(tasks)
 
-    out, err = batch._log_files(tasks[0])
-    assert status == ("submitted" if ok else "failed")
+    assert status == ("sent" if ok else "failed")
     if ok:
-        assert out.read_text().startswith("ran")
-    else:
-        assert str(err) in message
+        assert message.startswith("ran")
 
 
 def _run_main(monkeypatch, tmp_path, submit_command="bash"):
@@ -1102,3 +1099,75 @@ def test_multi_word_submit_command_is_split(tmp_path):
     lines = script.read_text().splitlines()
     submitted = shlex.split(lines[lines.index("# Submission command") + 1][2:])
     assert submitted[:2] == ["sbatch", "--parsable"]
+
+
+def _jobs(monkeypatch, tmp_path, jobs, extra=()):
+    argv = ["pytme-batch", "match", "--targets", str(tmp_path / "*.mrc"), "--dry-run"]
+    argv += ["--jobs", str(jobs), "--script-dir", str(tmp_path / "s"), *extra]
+    argv += ["--output-dir", str(tmp_path / "out"), "--", "-i", _template(tmp_path)]
+    monkeypatch.setattr(sys, "argv", argv + ["-a", "7"])
+    batch.main()
+    scripts = sorted((tmp_path / "s").glob("*.sh"))
+    listings = sorted((tmp_path / "s").glob("*.txt"))
+    return scripts, listings
+
+
+@pytest.mark.parametrize("jobs, sizes", [(2, [3, 2]), (8, [1, 1, 1, 1, 1])])
+def test_jobs_run_each_dataset_once(tmp_path, monkeypatch, jobs, sizes):
+    for index in range(5):
+        _dataset(tmp_path, name=f"TS_{index}")
+
+    scripts, listings = _jobs(monkeypatch, tmp_path, jobs)
+
+    lines = [[shlex.split(x) for x in p.read_text().splitlines()] for p in listings]
+    assert [len(job) for job in lines] == sizes
+    assert {x[0] for job in lines for x in job} == {"match"}
+    outputs = sorted(x[x.index("--output") + 1] for job in lines for x in job)
+    assert outputs == [str(tmp_path / "out" / f"TS_{i}.hdf5") for i in range(5)]
+    for script, listing in zip(scripts, listings, strict=True):
+        command = shlex.split(script.read_text().replace("\\\n", " "), comments=True)
+        assert command[-3:] == ["-m", "tme.cli._group", str(listing)]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_jobs_leave_out_finished_unless_forced(tmp_path, monkeypatch, caplog, force):
+    for index in range(3):
+        _dataset(tmp_path, name=f"TS_{index}")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "TS_1.hdf5").write_text("x")
+
+    extra = ["--force"] if force else []
+    with caplog.at_level(logging.WARNING):
+        (_,), (listing,) = _jobs(monkeypatch, tmp_path, 1, extra)
+
+    assert len(listing.read_text().splitlines()) == (3 if force else 2)
+    assert ("TS_1.hdf5" in listing.read_text()) == force
+    assert bool(caplog.records) == (not force)
+
+
+@pytest.mark.parametrize("failing, code", [((), 0), (("b",), 1), (("c",), 1)])
+def test_group_runs_every_command(tmp_path, monkeypatch, failing, code):
+    from tme.cli import _group, match, pick
+
+    seen = []
+
+    def main(kind):
+        argv = sys.argv[1:]
+        seen.append((kind, argv))
+        if argv[0] == "b" and "b" in failing:
+            raise RuntimeError
+        if argv[0] == "c" and "c" in failing:
+            sys.exit(1)
+
+    listing = tmp_path / "job.txt"
+    listing.write_text("match a\npick b\nmatch c 'd e'\nmatch f\n")
+    monkeypatch.setattr(match, "main", lambda: main("match"))
+    monkeypatch.setattr(pick, "main", lambda: main("pick"))
+    monkeypatch.setattr(sys, "argv", ["group", str(listing)])
+
+    with pytest.raises(SystemExit) as exit:
+        _group.main()
+
+    expected = [["a"], ["b"], ["c", "d e"], ["f"]]
+    assert seen == list(zip(["match", "pick", "match", "match"], expected))
+    assert exit.value.code == code

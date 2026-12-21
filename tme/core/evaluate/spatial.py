@@ -15,7 +15,14 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array, lax
 
-from ..fourier import inverse_scale, irfftn_at, phase_ramp, rfftn_at
+from ..fourier import (
+    correlate_at,
+    correlation_layout,
+    inverse_scale,
+    irfftn_at,
+    phase_ramp,
+    rfftn_at,
+)
 from ..geometry import Geometry, next_fast_len
 from ..scores import SpatialScore
 from ..transform import render
@@ -117,7 +124,7 @@ def _prepare_target(
         target_mask=target_mask,
         target_filter=target_filter,
     )
-    return MapTarget(terms=terms)
+    return MapTarget(terms=tuple(correlation_layout(t, geom.fast_shape) for t in terms))
 
 
 @cache
@@ -171,19 +178,16 @@ def _scale(
     if mask is None:
         mask = jnp.ones_like(template.data)
     fixed = Specimen(data=template.data, mask=mask)
+
     # A fixed mask also fixes n_obs.
     n_obs = jnp.sum(mask)
+    rows = [i for i, u in enumerate(used) if u]
+    terms = {
+        k: ms.template_terms[k](fixed, n_obs) for k in {ms.pairing[i][0] for i in rows}
+    }
+    found = _correlate(ms, terms, target, rows, geom.fast_shape)
 
-    spectra, moments = {}, [None] * len(ms.pairing)
-    for i, (k, j) in enumerate(ms.pairing):
-        if not used[i]:
-            continue
-        if k not in spectra:
-            term = ms.template_terms[k](fixed, n_obs)
-            spectra[k] = jnp.conj(rfftn_at(term, geom.fast_shape))
-        moments[i] = irfftn_at(spectra[k] * target.terms[j], geom.fast_shape)
-
-    scale = ms.scale(tuple(moments), n_obs)
+    scale = ms.scale(tuple(found.get(i) for i in range(len(ms.pairing))), n_obs)
     return crop(jnp.broadcast_to(scale, geom.fast_shape), geom)
 
 
@@ -262,23 +266,32 @@ def _moments(
         uses = _uses_data(ms, rendered.data.shape)
 
     read = _reads_moments(ms.response, len(ms.pairing))
-    needed = {k for i, (k, _) in enumerate(ms.pairing) if read[i] and uses[k]}
-    fa = {
-        k: jnp.conj(rfftn_at(ms.template_terms[k](rendered, n_obs), geom.fast_shape))
-        for k in sorted(needed)
+    rows = [i for i, (k, _) in enumerate(ms.pairing) if read[i] and uses[k]]
+    terms = {
+        k: ms.template_terms[k](rendered, n_obs)
+        for k in sorted({ms.pairing[i][0] for i in rows})
     }
+    found = _correlate(ms, terms, target, rows, geom.fast_shape)
     return tuple(
-        (
-            None
-            if not read[i]
-            else (
-                irfftn_at(fa[k] * target.terms[j], geom.fast_shape)
-                if uses[k]
-                else reuse[i]
-            )
-        )
-        for i, (k, j) in enumerate(ms.pairing)
+        found[i] if i in found else reuse[i] if read[i] else None
+        for i in range(len(ms.pairing))
     )
+
+
+def _correlate(
+    ms: SpatialScore,
+    terms: dict[int, Array],
+    target: MapTarget,
+    rows: list[int],
+    shape: tuple[int, ...],
+) -> dict[int, Array]:
+    """Moments of the pairings in ``rows``, each template term transformed once."""
+    found = {}
+    for k, term in terms.items():
+        group = [i for i in rows if ms.pairing[i][0] == k]
+        spectra = [target.terms[ms.pairing[i][1]] for i in group]
+        found.update(zip(group, correlate_at(term, spectra, shape)))
+    return found
 
 
 def _rendered(

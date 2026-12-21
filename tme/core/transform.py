@@ -304,23 +304,29 @@ def prepare_spectrum(template: Array, pad: int, center: Sequence[float]) -> Arra
     return spectrum
 
 
-def _gather(spectrum: Array, coords: Array, origin: tuple[int, ...]) -> Array:
-    """d-linear sample of a spectrum stored at unwrapped frequencies."""
-    # The spectrum is Hermitian, so one flip per sample keeps all corners stored.
-    flip = coords[:, -1] < 0
-    coords = jnp.where(flip[:, None], -coords, coords)
-    base = jnp.floor(coords)
-    frac = coords - base
-    base = base.astype(jnp.int32) + jnp.asarray(origin, dtype=jnp.int32)
+def _gather(spectrum: Array, coords: Sequence[Array], origin: tuple[int, ...]) -> Array:
+    """d-linear sample of a spectrum stored at unwrapped frequencies.
 
-    out = jnp.zeros(coords.shape[0], dtype=spectrum.dtype)
-    for corner in product((0, 1), repeat=coords.shape[-1]):
-        weight = 1.0
+    ``coords`` holds one array of shape ``(npoints,)`` per axis.
+    """
+    # The spectrum is Hermitian, so one flip per sample keeps all corners stored.
+    flip = coords[-1] < 0
+    coords = [jnp.where(flip, -c, c) for c in coords]
+    base = [jnp.floor(c) for c in coords]
+    frac = [c - b for c, b in zip(coords, base)]
+    base = [b.astype(jnp.int32) + o for b, o in zip(base, origin)]
+    strides = [math.prod(spectrum.shape[axis + 1 :]) for axis in range(spectrum.ndim)]
+    table = spectrum.reshape(-1)
+
+    out = jnp.zeros(flip.shape, dtype=spectrum.dtype)
+    for corner in product((0, 1), repeat=len(coords)):
+        weight, index = 1.0, 0
         for axis, step in enumerate(corner):
-            weight = weight * (frac[:, axis] if step else 1 - frac[:, axis])
-        index = tuple(base[:, axis] + step for axis, step in enumerate(corner))
-        # Reads past the table are out of range or carry zero weight.
-        out = out + weight * spectrum.at[index].get(mode="clip")
+            weight = weight * (frac[axis] if step else 1 - frac[axis])
+            # Reads past the table are out of range or carry zero weight.
+            row = jnp.clip(base[axis] + step, 0, spectrum.shape[axis] - 1)
+            index = index + row * strides[axis]
+        out = out + weight * table.at[index].get(mode="promise_in_bounds")
     return jnp.where(flip, jnp.conj(out), out)
 
 
@@ -417,11 +423,11 @@ def rotate_spectrum(
 
     nu = physical(index, shape)
 
-    # The rotation leads so a vmap over rotations keeps its axis major.
-    rotated = jnp.matmul(
-        jnp.asarray(rotation, dtype=jnp.float32), nu.T, precision=lax.Precision.HIGHEST
-    ).T
-    coords = rotated * jnp.asarray(periods, dtype=jnp.float32)
+    rotation = jnp.asarray(rotation, dtype=jnp.float32)
+    coords = [
+        period * sum(rotation[i, j] * nu[:, j] for j in range(len(shape)))
+        for i, period in enumerate(periods)
+    ]
     values = _gather(spectrum, coords, origin)
 
     # Reducing each term by whole turns keeps the float32 phase accurate at any N.

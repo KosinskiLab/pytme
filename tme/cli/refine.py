@@ -187,6 +187,7 @@ def _summarize(shifts: np.ndarray, angles: np.ndarray, n_total: int) -> dict:
 
 
 def main():
+    begin = time()
     _common.setup_logging()
     args = parse_args()
 
@@ -397,7 +398,8 @@ def main():
     )
     logger.info(f"\nWrote {n_total} particles to {args.output}.")
     logger.info("\n" + "-" * 80)
-    logger.info(f"\nRuntime real: {time() - start:.3f}s.")
+    runtime, total = time() - start, time() - begin
+    logger.info(f"\nRefinement took {runtime:.1f} s, {total:.1f} s in total.")
 
 
 if __name__ == "__main__":

@@ -58,9 +58,12 @@ Extensions
 pytme uses custom extensions to improve performance. They are compiled
 on demand the first time they are needed and cached, so there
 is nothing to do in a typical installation. Compilation requires a C++
-compiler (overridden with ``CXX``) in ``PATH``, and for GPU the cuFFT,
-CUDA runtime and NVCC headers (the ``cuda12`` and ``cuda13`` extras
-install these), or a CUDA toolkit under ``CUDA_HOME``.
+compiler (overridden with ``CXX``) in ``PATH``, and for GPU the CUDA
+wheels (the ``cuda12`` and ``cuda13`` extras install these) or a CUDA
+toolkit under ``CUDA_HOME``. Some GPU extensions also need
+``nvidia-mathdx``, which both extras install. To install without it, use
+``pip install pytme 'jax[cuda13]'``. If an extension cannot be built,
+pytme logs a warning and falls back to ``jnp.fft``, which is slower.
 
 For shared installations, modules, and containers, ``pytme-build`` builds
 extensions ahead of time. ``pytme-build --check`` checks whether they

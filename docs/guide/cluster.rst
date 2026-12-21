@@ -57,6 +57,13 @@ explicitly selects local execution.
 partition and QoS in the example with your cluster's settings. Without this
 option, the scheduler's defaults apply.
 
+By default each dataset is its own job. ``--jobs N`` spreads the datasets
+over ``N`` jobs, and each job runs its datasets one after another in a single
+process. The start-up cost is then paid once per job. Set ``N`` to the number
+of jobs you want to run at the same time, for example the number of GPUs.
+
+.. versionadded:: 1.0.1
+
 
 Run pick jobs
 -------------

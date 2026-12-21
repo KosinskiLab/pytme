@@ -426,14 +426,6 @@ class _Merged:
     def __getitem__(self, region: tuple[slice, ...]) -> np.ndarray:
         return self.read(region, rotations=False)[0]
 
-    def at(self, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Rotation index and input at each of ``positions``."""
-        out = np.zeros((2, len(positions)), np.int32)
-        for i, position in enumerate(positions):
-            _, index, entity = self.merge(tuple(slice(p, p + 1) for p in position))
-            out[:, i] = index.item(), entity.item()
-        return out[0], out[1]
-
     def statistics(self, block: tuple[int, ...], edge: int) -> int:
         """Scored voxels at least ``edge`` from a face. Sets the background mean."""
         n = len(self.results)
@@ -615,8 +607,9 @@ def call_peaks(
     scores: _Merged,
     template_mask: np.ndarray,
     budget: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Call peaks in ``scores``, block by block."""
+) -> tuple[np.ndarray, ...]:
+    """Positions, scores, rotation indices and inputs of the peaks in ``scores``."""
+    import jax
     import jax.numpy as jnp
 
     from ..core.reducer import (
@@ -650,10 +643,11 @@ def call_peaks(
     if budget is not None:
         block = _block_shape(scores.shape, margin, budget)
 
-    result = None
+    # Rotation and input of every candidate.
+    found, result = {}, None
     for core in tile(scores.shape, block):
         region = grow(core, margin, scores.shape)
-        volume, index, _ = scores.read(region, kind == "recursive_masking")
+        volume, index, entity = scores.read(region)
 
         # The edge distance is measured from the faces of the whole map.
         for axis, keep in enumerate(_inner(region, scores.shape, edge)):
@@ -663,22 +657,33 @@ def call_peaks(
             kwargs["rotation_index"] = jnp.asarray(index)
 
         reducer = factories[kind](_identity_geometry(volume.shape), **kwargs)
-        state = reducer.update(
+        state = jax.jit(reducer.update)(
             reducer.init(), _device_volume(volume), None, jnp.zeros((1,), jnp.int32)
         )
         if result is None:
             result = reducer.allocate(state, scores.shape, None)
 
         start = tuple(r.start for r in region)
-        result = reducer.absorb(result, _in_core(state, core, start), start)
+        state = _in_core(state, core, start)
+        local = np.asarray(state.position)[np.asarray(state.score) > -np.inf]
+        for p, r, e in zip(
+            local + start, index[tuple(local.T)], entity[tuple(local.T)]
+        ):
+            found[tuple(p.tolist())] = (r, e)
+        result = reducer.absorb(result, state, start)
 
-    state = reducer.finalize(result)
+    state = jax.jit(reducer.finalize)(result)
     keep = np.asarray(state.score) > -np.inf
     position, score = np.asarray(state.position)[keep], np.asarray(state.score)[keep]
+    index, entity = (
+        np.array([found[tuple(p.tolist())] for p in position], np.int32)
+        .reshape(-1, 2)
+        .T
+    )
 
     if len(position) == kwargs["k"]:
         logger.warning("Found exactly --n-peaks peaks, so there may be more.")
-    return position, score
+    return position, score, index, entity
 
 
 def _in_core(state: "PeakState", core: tuple[slice, ...], start: tuple[int, ...]):
@@ -756,6 +761,7 @@ def _pick(args: argparse.Namespace, scores: _Merged) -> None:
         if mask.shape != scores.shape:
             # The voxels of the target grid that a cropped match scored.
             grid = [g * p // q for g in grid]
+
         scores.mask = lambda region: (
             mask[np.ix_(*(g[r] for g, r in zip(grid, region)))] != 0
         )
@@ -837,6 +843,7 @@ def _pick(args: argparse.Namespace, scores: _Merged) -> None:
                 note += f", best {scores.best[i]:.3f}"
             inputs[i + 1] = f"{path} ({note})"
         _common.print_block(name="Inputs", data=inputs, logger=logger)
+
     if args.background_file:
         _common.print_block(
             name="Background Inputs",
@@ -880,12 +887,13 @@ def _pick(args: argparse.Namespace, scores: _Merged) -> None:
         logger=logger,
     )
 
-    translations, peak_scores = call_peaks(args, scores, template_mask, budget)
+    translations, peak_scores, index, entity = call_peaks(
+        args, scores, template_mask, budget
+    )
     if len(translations) == 0:
         logger.warning("No peaks found. Try a lower --min-score.")
-
-    index, entity = scores.at(translations)
     peak_rotations = _rotation_table(scores.rotations, template.ndim)[index]
+
     # Oversampling follows peak calling, as the --n-fp cutoff models grid samples.
     if args.peak_oversampling is not None and len(translations):
         translations, peak_scores = _oversample_peaks(
