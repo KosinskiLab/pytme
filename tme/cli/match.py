@@ -464,6 +464,7 @@ def _search_mask(
 
 
 def main():
+    begin = time()
     _common.setup_logging()
     args = parse_args()
 
@@ -710,7 +711,8 @@ def main():
 
     runtime = time() - start
     logger.info("\n" + "-" * 80)
-    logger.info(f"\nRuntime real: {runtime:.3f}s.")
+    total = time() - begin
+    logger.info(f"\nMatching took {runtime:.1f} s, {total:.1f} s in total.")
 
 
 if __name__ == "__main__":

@@ -173,7 +173,8 @@ def test_chunk_bytes_track_xla_accounting(calibration, bound):
         total_measured += measured
         total_predicted += predicted
 
-    assert 0.70 <= total_measured / total_predicted <= 1.15
+    # The estimate is for the jnp path and overcharges the fused path.
+    assert 0.60 <= total_measured / total_predicted <= 1.15
 
 
 def test_batched_gcc_memory_estimate():

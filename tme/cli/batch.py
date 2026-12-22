@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -232,9 +232,30 @@ class Task:
             module.parse_args(self.argv(), parser=child)
         except ValueError as error:
             raise SystemExit(
-                f"pytme batch: the command line assembled for {self.dataset_id} is not "
+                f"The command line assembled for {self.dataset_id} is not "
                 f"valid for {self.executable}: {error}"
             )
+
+
+@dataclass
+class TaskGroup(Task):
+    """
+    One job running several tasks in a single process.
+
+    Parameters
+    ----------
+    listing : Path
+        File of pytme command lines, one task per line.
+    """
+
+    listing: Path = field(kw_only=True)
+
+    @property
+    def launcher(self) -> tuple[str, ...]:
+        return (Path(sys.executable).as_posix(), "-m", "tme.cli._group")
+
+    def argv(self) -> list[str]:
+        return [str(self.listing)]
 
 
 _PAIRING = "paired with the other patterns by the part matched by *"
@@ -545,12 +566,12 @@ def discover(
             "Files are missing for supplied patterns:\n" + "\n".join(missing)
         )
 
-    datasets = []
+    datasets, report = [], {}
     for dataset_id, files in sorted(selected.items()):
         if tool.anchor.single:
             files = _first(files, dataset_id, anchor)
 
-        found, line = {}, f"{dataset_id}: {tool.anchor.label} {len(files)}"
+        found, line = {}, f"{tool.anchor.label} {len(files)}"
         for slot in tool.sides:
             given = patterns.get(slot.option)
             if not given:
@@ -561,7 +582,7 @@ def discover(
                 found[slot.option] = _first(found[slot.option], dataset_id, given[0])
             line += f" | {slot.label} Ok"
 
-        logger.info(line)
+        report[dataset_id] = line
         datasets.append(
             Dataset(
                 dataset_id=dataset_id,
@@ -570,6 +591,7 @@ def discover(
             )
         )
 
+    _common.print_block("Datasets", report, logger)
     return datasets
 
 
@@ -595,6 +617,7 @@ class ExecutionBackend:
         if script_dir is None:
             # One directory per run, so concurrent users never share a script name.
             script_dir = Path(mkdtemp(prefix="pytme_batch_"))
+
         self.script_dir = script_dir
         self.script_dir.mkdir(exist_ok=True, parents=True)
 
@@ -641,8 +664,8 @@ class ExecutionBackend:
         Returns
         -------
         tuple of str and str
-            ``"submitted"``, ``"skipped"`` or ``"failed"``, and the scheduler's
-            output or the reason it was not submitted.
+            ``"sent"``, ``"skipped"`` or ``"failed"``, and the submit command's
+            output or the reason the script was not sent.
         """
 
         script_path = None
@@ -664,23 +687,16 @@ class ExecutionBackend:
                 # Quoted, so paths with spaces stay one argument after splitting.
                 quoted = {k: shlex.quote(v) for k, v in placeholders.items()}
                 cmd.extend(shlex.split(self.submit_args.format(**quoted)))
-            local = _scheduler(self.submit_command) in ("bash", "bash.exe")
-            cmd.append(script_path.as_posix() if local else str(script_path))
+
+            # bash on Windows reads forward slashes only.
+            cmd.append(script_path.as_posix())
 
             self.create_script(task, path=script_path, submit_command=shlex.join(cmd))
-
             if self.dry_run:
-                return "submitted", f"DRY_RUN: {script_path}"
+                return "sent", f"DRY_RUN: {script_path}"
 
-            if local:
-                cmd[0] = shutil.which(cmd[0]) or cmd[0]
-                with open(logs[0], "w") as out, open(logs[1], "w") as err:
-                    returncode = subprocess.run(cmd, stdout=out, stderr=err).returncode
-                if returncode:
-                    return "failed", f"{task.dataset_id} failed locally, see {logs[1]}"
-                logger.info(f"Ran {task.dataset_id} locally")
-                return "submitted", "local"
-
+            # Windows would search System32 before PATH.
+            cmd[0] = shutil.which(cmd[0]) or cmd[0]
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -688,16 +704,13 @@ class ExecutionBackend:
                 errors="replace",
                 check=True,
             )
-            message = _scheduler_log_text(result.stdout).strip() or "submitted"
+            message = _scheduler_log_text(result.stdout).strip() or "sent"
             logger.info(f"{task.dataset_id}: {message}")
-            return "submitted", message
+            return "sent", message
 
         except subprocess.CalledProcessError as e:
             stderr = _scheduler_log_text(e.stderr or "")
-            return (
-                "failed",
-                f"Failed to submit {script_path or task.dataset_id}: {stderr}",
-            )
+            return "failed", f"{script_path} failed: {stderr}"
         except Exception as e:
             return (
                 "failed",
@@ -707,11 +720,6 @@ class ExecutionBackend:
     def submit_jobs(self, tasks: list) -> list[tuple[str, str]]:
         """Submit multiple jobs."""
         return [self.submit_job(task) for task in tasks]
-
-
-def _scheduler(submit_command: str) -> str:
-    """The known scheduler ``submit_command`` names, or the command's own name."""
-    return Path(shlex.split(submit_command)[0]).name if submit_command else ""
 
 
 def resolve_submit_command(submit_command: str) -> str:
@@ -809,6 +817,12 @@ def _add_tool_parser(
         help="Generate scripts but do not submit jobs.",
     )
     job.add_argument("--force", action="store_true", help="Rerun completed jobs.")
+    job.add_argument(
+        "--jobs",
+        type=_common.check_bounded_dtype(int, 1),
+        help="Number of jobs the datasets are spread over, each running its datasets "
+        "in one process. Defaults to one job per dataset.",
+    )
 
     parser.add_argument(
         "child",
@@ -900,16 +914,18 @@ def setup(args: argparse.Namespace) -> list[Task]:
     _common.print_block(
         name="Discovering Dataset",
         data={
-            slot.option: ", ".join(patterns[slot.option]) or None for slot in tool.slots
+            slot.option: ", ".join(patterns[slot.option])
+            for slot in tool.slots
+            if patterns[slot.option]
         },
         logger=logger,
     )
-    logger.info("\n" + "-" * 80 + "\n")
 
     try:
         datasets = discover(tool, patterns, only=args.datasets)
     except ValueError as error:
         raise SystemExit(f"pytme batch: {error}") from error
+
     tasks = [
         Task(
             tool=tool,
@@ -920,6 +936,22 @@ def setup(args: argparse.Namespace) -> list[Task]:
         for dataset in datasets
     ]
     return _prepare(tasks, tool.kind, args.child)
+
+
+def spread(tasks: list[Task], jobs: int, script_dir: Path) -> list[TaskGroup]:
+    """``tasks`` as at most ``jobs`` groups, each run in one process."""
+    groups = []
+    for index in range(min(jobs, len(tasks))):
+        share = tasks[index::jobs]
+        listing = script_dir / f"pytme_job_{index}.txt"
+        lines = (shlex.join([task.tool.kind, *task.argv()]) for task in share)
+        listing.write_text("".join(f"{line}\n" for line in lines))
+
+        first, dataset = share[0], Dataset(f"job_{index}", [], {})
+        groups.append(
+            TaskGroup(first.tool, dataset, [], first.output_dir, listing=listing)
+        )
+    return groups
 
 
 def main():
@@ -946,16 +978,22 @@ def main():
         data={"Submit command": submit_command, "Scripts": backend.script_dir},
         logger=logger,
     )
+    if args.jobs is not None:
+        pending = [task for task in tasks if args.force or not task.output.exists()]
+        finished = [task for task in tasks if task not in pending]
+        tasks = finished + spread(pending, args.jobs, backend.script_dir)
+
+    logger.info("\n" + "-" * 80)
     results = backend.submit_jobs(tasks)
-    by_status = {"submitted": [], "skipped": [], "failed": []}
+    by_status = {"sent": [], "skipped": [], "failed": []}
     for task, (status, message) in zip(tasks, results):
         by_status[status].append((task.dataset_id, message))
 
-    submitted = [message for _, message in by_status["submitted"]]
+    sent = len(by_status["sent"])
     if args.dry_run:
-        logger.info(f"Dry run done. {len(submitted)} jobs would be submitted.")
+        logger.info(f"Dry run done. {sent} jobs would be sent to {submit_command}.")
     else:
-        logger.info(f"Submitted {len(submitted)} jobs successfully.")
+        logger.info(f"Sent {sent} jobs to {submit_command}.")
 
     if by_status["skipped"]:
         logger.warning(f"Skipped {len(by_status['skipped'])} jobs:")

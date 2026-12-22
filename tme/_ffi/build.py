@@ -15,13 +15,28 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import HOST_SOURCE, KINDS, SOURCE, arch_flags, candidates, install_target, locate
+from . import (
+    CORRELATE_HOST,
+    HOST_SOURCE,
+    KINDS,
+    SOURCE,
+    arch_flags,
+    candidates,
+    install_target,
+    locate,
+)
 
 
 def _nvidia_roots() -> list[Path]:
     """Every ``site-packages/nvidia`` the interpreter can see."""
+    bases = site.getsitepackages()
+
+    # Python skips ~/.local inside a venv and otherwise searches it first.
+    if site.ENABLE_USER_SITE:
+        bases.insert(0, site.getusersitepackages())
+
     roots = []
-    for base in {*site.getsitepackages(), site.getusersitepackages()}:
+    for base in bases:
         candidate = Path(base) / "nvidia"
         if candidate.is_dir():
             roots.append(candidate)
@@ -54,6 +69,7 @@ def _flags() -> tuple[list[str], list[str]]:
     wheels = {
         "cufft": ("cufft", "libcufft"),
         "cudart": ("cuda_runtime", "libcudart"),
+        "nvrtc": ("cuda_nvrtc", "libnvrtc"),
     }
     missing = []
     for name, (package, stem) in wheels.items():
@@ -80,7 +96,13 @@ def _flags() -> tuple[list[str], list[str]]:
                 "CUDA toolkit."
             )
         includes.append(f"-I{home}/include")
-        links += [f"-L{home}/lib64", "-lcufft", "-lcudart", f"-Wl,-rpath,{home}/lib64"]
+        links += [
+            f"-L{home}/lib64",
+            "-lcufft",
+            "-lcudart",
+            "-lnvrtc",
+            f"-Wl,-rpath,{home}/lib64",
+        ]
 
     return includes, links
 
@@ -96,6 +118,7 @@ def command(output: Path, cxx: str | None = None) -> list[str]:
         "-fPIC",
         *includes,
         str(SOURCE),
+        str(CORRELATE_HOST),
         "-o",
         str(output),
         *links,
@@ -141,6 +164,42 @@ def build_host(output: Path, cxx: str | None = None) -> subprocess.CompletedProc
     return subprocess.run(command_host(output, cxx), capture_output=True, text=True)
 
 
+def kernel_includes() -> list[Path]:
+    """
+    Header directories NVRTC compiles the correlation kernel against.
+
+    Raises
+    ------
+    RuntimeError
+        If the cuFFTDx headers of ``nvidia-mathdx`` are missing.
+    """
+    mathdx = _find("mathdx/include")
+    if mathdx is None:
+        raise RuntimeError("No cuFFTDx headers found, install nvidia-mathdx.")
+
+    # CUDA 13 moved libcu++ into include/cccl.
+    found = [
+        _find(sub)
+        for sub in (
+            "cuda_cccl/include",
+            "cuda_runtime/include",
+            "cu13/include",
+            "cu13/include/cccl",
+        )
+    ]
+    home = os.environ.get("CUDA_HOME") or os.environ.get("EBROOTCUDA")
+    cuda = [Path(home) / "include", Path(home) / "include" / "cccl"] if home else []
+    cutlass = mathdx.parent / "external" / "cutlass" / "include"
+    return [mathdx, cutlass, *(d for d in found if d is not None), *cuda]
+
+
+def correlate_missing() -> str | None:
+    """What the fused correlation lacks on this install, or None."""
+    if _find("mathdx/include") is None:
+        return "no cuFFTDx headers, install nvidia-mathdx"
+    return None
+
+
 def check(kind: str) -> int:
     """Report one library's search paths and load status, returning an exit code."""
     from ..core import fourier
@@ -151,6 +210,7 @@ def check(kind: str) -> int:
     else:
         active = fourier._on_cpu()
         print(f"host library   {'on' if active else 'off, not the CPU backend'}")
+
     try:
         paths = candidates(kind)
     except ImportError as error:

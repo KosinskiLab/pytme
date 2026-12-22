@@ -166,9 +166,10 @@ class Geometry:
         if len(target_shape) not in (2, 3):
             raise ValueError("Only 2D and 3D matching is supported.")
 
+        from .fourier import fast_shape
+
         conv = _conv_shape(target_shape, template_shape, pad_target)
-        fast = tuple(next_fast_len(x) for x in conv)
-        return cls(target_shape, template_shape, fast, pad_target)
+        return cls(target_shape, template_shape, fast_shape(conv), pad_target)
 
     @property
     def rfft_shape(self) -> tuple[int, ...]:

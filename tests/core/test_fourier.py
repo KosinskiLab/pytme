@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 
 from tme.core.fourier import (
+    correlate_at,
+    correlation_layout,
     inverse_scale,
     irfftn_at,
     multiplicity,
@@ -265,6 +267,16 @@ class TestWhereTheLibraryLives:
             monkeypatch.setattr(builder, "_flags", lambda lib=lib: ([], [f"-L{lib}"]))
             names.add(ffi.filename())
         assert len(names) == 2
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_user_site_searched_only_when_enabled(self, monkeypatch, tmp_path, enabled):
+        from tme._ffi import build as builder
+
+        (tmp_path / "user" / "nvidia").mkdir(parents=True)
+        monkeypatch.setattr("site.getsitepackages", lambda: [str(tmp_path / "venv")])
+        monkeypatch.setattr("site.getusersitepackages", lambda: str(tmp_path / "user"))
+        monkeypatch.setattr("site.ENABLE_USER_SITE", enabled)
+        assert (tmp_path / "user" / "nvidia" in builder._nvidia_roots()) is enabled
 
 
 class TestOnDemandBuild:
@@ -605,6 +617,8 @@ class TestHostTransforms:
 
         if not shutil.which(os.environ.get("CXX", "c++")):
             pytest.skip("no C++ compiler")
+        if jax.default_backend() != "cpu":
+            pytest.skip("host transforms run on the CPU backend")
         monkeypatch.delenv("PYTME_NO_COMPILE", raising=False)
         fourier._host_transforms.cache_clear()
         monkeypatch.setattr(fourier, "_on_cpu", lambda: True)
@@ -746,3 +760,203 @@ class TestHostLibraryBuild:
         cmd = builder.command_host(tmp_path / "out.so")
         assert not any("cufft" in part or "cudart" in part for part in cmd)
         assert str(builder.HOST_SOURCE) in cmd
+
+
+def _correlation(term, target, shape):
+    padded = np.zeros(shape)
+    padded[tuple(slice(0, n) for n in term.shape)] = term
+    product = np.conj(np.fft.rfftn(padded)) * np.fft.rfftn(target)
+    return np.fft.irfftn(product, s=shape, axes=(0, 1, 2))
+
+
+def _spectrum(target, shape):
+    spectrum = np.fft.rfftn(target).astype(np.complex64) * np.float32(
+        inverse_scale(shape)
+    )
+    return correlation_layout(jnp.asarray(spectrum), shape)
+
+
+@pytest.mark.parametrize("length", [128, 490, 768, 896, 960, 1536])
+def test_correlate_at_matches_numpy(length):
+    shape = (length, 6, 10)
+    rng = np.random.default_rng(length)
+    term = rng.standard_normal((5, 4, 3)).astype(np.float32)
+    target = rng.standard_normal(shape).astype(np.float32)
+
+    got = jax.jit(lambda t, s: correlate_at(t, (s,), shape)[0])(
+        jnp.asarray(term), _spectrum(target, shape)
+    )
+    want = _correlation(term, target, shape)
+    # float32 transforms of a few thousand points stay well inside 1e-5 of the peak.
+    np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
+
+
+@pytest.mark.parametrize("batch", ["templates", "targets", "pairs", "both"])
+def test_correlate_at_batches(batch):
+    shape = (960, 6, 10)
+    rng = np.random.default_rng(1)
+    terms = rng.standard_normal((2, 5, 4, 3)).astype(np.float32)
+    targets = rng.standard_normal((2, *shape)).astype(np.float32)
+    spectra = jnp.stack([_spectrum(target, shape) for target in targets])
+    want = np.stack([[_correlation(t, x, shape) for t in terms] for x in targets])
+
+    def correlate(term, spectrum):
+        return correlate_at(term, (spectrum,), shape)[0]
+
+    fn, spectrum, want = {
+        "templates": (jax.vmap(correlate, (0, None)), spectra[0], want[0]),
+        "targets": (jax.vmap(correlate, (None, 0)), spectra, want),
+        "pairs": (jax.vmap(correlate, (0, 0)), spectra, want[[0, 1], [0, 1]]),
+        "both": (jax.vmap(jax.vmap(correlate, (0, None)), (None, 0)), spectra, want),
+    }[batch]
+    got = jax.jit(fn)(jnp.asarray(terms), spectrum)
+    np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
+
+
+def test_correlate_at_shares_the_term_transform():
+    shape = (960, 6, 10)
+    rng = np.random.default_rng(3)
+    term = rng.standard_normal((5, 4, 3)).astype(np.float32)
+    targets = rng.standard_normal((2, *shape)).astype(np.float32)
+    spectra = [_spectrum(target, shape) for target in targets]
+    got = jax.jit(lambda t, s: correlate_at(t, s, shape))(jnp.asarray(term), spectra)
+    assert len(got) == 2
+    for g, target in zip(got, targets):
+        want = _correlation(term, target, shape)
+        np.testing.assert_allclose(g, want, atol=1e-5 * np.abs(want).max())
+
+
+@pytest.mark.parametrize(
+    "length, fused", [(128, True), (768, True), (896, True), (960, True), (490, False)]
+)
+def test_correlation_kernel_covers_split_lengths(length, fused):
+    from tme._ffi import build
+    from tme.core import fourier
+
+    if not fourier._has_cuda() or build.correlate_missing() is not None:
+        pytest.skip("CUDA, nvcc and cuFFTDx required")
+    assert (fourier._fused((length, 6, 10)) is not None) is fused
+
+
+def test_correlate_at_derivative_matches_composition(monkeypatch):
+    from tme._ffi import build
+    from tme.core import fourier
+
+    shape = (960, 6, 10)
+    if not fourier._has_cuda() or build.correlate_missing() is not None:
+        pytest.skip("CUDA and cuFFTDx required")
+    assert fourier._fused(shape) is not None
+
+    rng = np.random.default_rng(2)
+    term = jnp.asarray(rng.standard_normal((5, 4, 3)), jnp.float32)
+    target = rng.standard_normal(shape).astype(np.float32)
+    weights = jnp.asarray(rng.standard_normal(shape), jnp.float32)
+    natural = jnp.asarray(
+        np.fft.rfftn(target).astype(np.complex64) * np.float32(inverse_scale(shape))
+    )
+
+    def loss(t, s):
+        return jnp.sum(correlate_at(t, (s,), shape)[0] * weights)
+
+    fused = jax.grad(loss, argnums=(0, 1))(term, correlation_layout(natural, shape))
+    monkeypatch.setattr(fourier, "_fused", lambda shape: None)
+    ref = jax.grad(loss, argnums=(0, 1))(term, natural)
+
+    np.testing.assert_allclose(
+        fused[0], ref[0], atol=1e-5 * np.abs(np.asarray(ref[0])).max()
+    )
+    spectrum_grad = jnp.moveaxis(fused[1], -1, -3)
+    np.testing.assert_allclose(
+        spectrum_grad, ref[1], atol=1e-5 * np.abs(np.asarray(ref[1])).max()
+    )
+
+
+@pytest.mark.parametrize("shape", [(315, 315, 189), (33, 35), (64, 64, 64), (7, 5)])
+def test_fast_shape_covers_the_bound_with_an_even_last_axis(shape):
+    from tme.core.fourier import fast_shape
+    from tme.core.geometry import next_fast_len
+
+    fast = fast_shape(shape)
+    assert all(f >= n for f, n in zip(fast, shape))
+    assert all(next_fast_len(f) == f for f in fast)
+    assert fast[-1] % 2 == 0
+
+
+@pytest.mark.parametrize("cuda, missing", [(False, None), (True, "no headers")])
+def test_fast_shape_keeps_the_smallest_length_without_the_fused_correlation(
+    monkeypatch, cuda, missing
+):
+    from tme._ffi import build
+    from tme.core import fourier
+
+    monkeypatch.setattr(fourier, "_has_cuda", lambda: cuda)
+    monkeypatch.setattr(build, "correlate_missing", lambda: missing)
+    assert fourier.fast_shape((315, 315, 192)) == (315, 315, 192)
+
+
+@pytest.mark.parametrize(
+    "bound, length", [(315, 320), (577, 600), (601, 625), (4097, 4116)]
+)
+def test_fast_shape_takes_a_fused_length_on_the_first_of_three_axes(
+    monkeypatch, bound, length
+):
+    from tme._ffi import build
+    from tme.core import fourier
+    from tme.core.geometry import next_fast_len
+
+    monkeypatch.setattr(fourier, "_has_cuda", lambda: True)
+    monkeypatch.setattr(build, "correlate_missing", lambda: None)
+    assert fourier.fast_shape((bound, 64, 64)) == (length, 64, 64)
+    assert fourier.fast_shape((bound, 64)) == (next_fast_len(bound), 64)
+
+
+def test_geometry_transforms_at_the_fast_shape():
+    from tme.core.fourier import fast_shape
+
+    geom = Geometry.build((300, 300, 180), (16, 16, 10), pad_target=True)
+    assert geom.fast_shape == fast_shape((315, 315, 189))
+    assert geom.fast_shape[-1] == 192
+
+
+def test_fused_correlation_declines_an_odd_volume_once(monkeypatch, caplog):
+    import logging
+
+    from tme.core import fourier
+
+    kernel = object()
+    monkeypatch.setattr(fourier, "_has_cuda", lambda: True)
+    monkeypatch.setattr(fourier, "_unnormalised_inverse", lambda shape: kernel)
+    monkeypatch.setattr(fourier, "_cuda_correlate", lambda length: kernel)
+    fourier._odd_volume.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="tme.core.fourier"):
+        assert fourier._fused((27, 25, 21)) is None
+        assert fourier._fused((27, 25, 21)) is None
+        assert fourier._fused((27, 25, 22)) is kernel
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+
+def test_fused_correlation_is_quiet_where_no_kernel_runs(monkeypatch, caplog):
+    import logging
+
+    from tme.core import fourier
+
+    monkeypatch.setattr(fourier, "_has_cuda", lambda: True)
+    monkeypatch.setattr(fourier, "_unnormalised_inverse", lambda shape: object())
+    monkeypatch.setattr(fourier, "_cuda_correlate", lambda length: None)
+    fourier._odd_volume.cache_clear()
+    with caplog.at_level(logging.WARNING, logger="tme.core.fourier"):
+        assert fourier._fused((27, 25, 21)) is None
+    assert not caplog.records
+
+
+def test_correlate_at_batches_an_odd_volume():
+    shape = (63, 45, 45)
+    rng = np.random.default_rng(5)
+    terms = rng.standard_normal((3, 5, 4, 3)).astype(np.float32)
+    target = rng.standard_normal(shape).astype(np.float32)
+    want = np.stack([_correlation(term, target, shape) for term in terms])
+
+    got = jax.jit(jax.vmap(lambda t, s: correlate_at(t, (s,), shape)[0], (0, None)))(
+        jnp.asarray(terms), _spectrum(target, shape)
+    )
+    np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())

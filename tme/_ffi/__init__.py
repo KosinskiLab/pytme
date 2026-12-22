@@ -13,6 +13,8 @@ from pathlib import Path
 from ..utils import cache
 
 __all__ = [
+    "CORRELATE_HOST",
+    "CORRELATE_SOURCE",
     "HOST_SOURCE",
     "KINDS",
     "SOURCE",
@@ -20,6 +22,7 @@ __all__ = [
     "build_target",
     "cache_dir",
     "candidates",
+    "correlate_target",
     "filename",
     "install_target",
     "locate",
@@ -30,6 +33,8 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "unnorm_fft.cc"
 HOST_SOURCE = HERE / "host_fft.cc"
 HOST_HEADER = HERE / "pocketfft_hdronly.h"
+CORRELATE_SOURCE = HERE / "correlate.cu"
+CORRELATE_HOST = HERE / "correlate.cc"
 
 KINDS = ("cuda", "host")
 
@@ -55,6 +60,7 @@ def filename(kind: str = "cuda") -> str:
         from .build import _flags
 
         hashed = sha256(SOURCE.read_bytes())
+        hashed.update(CORRELATE_HOST.read_bytes())
         try:
             hashed.update(" ".join(sum(_flags(), [])).encode())
         except RuntimeError:
@@ -102,3 +108,17 @@ def install_target(kind: str = "cuda") -> Path:
     if not os.access(directory, os.W_OK):
         directory = cache_dir()
     return directory / filename(kind)
+
+
+def correlate_target(length: int, arch: int) -> Path:
+    """Cache path of the correlation kernel for a first-axis ``length`` and ``arch``."""
+    from hashlib import sha256
+
+    from .build import kernel_includes
+
+    includes = kernel_includes()
+    hashed = sha256(CORRELATE_SOURCE.read_bytes())
+    hashed.update(" ".join(map(str, includes)).encode())
+    hashed.update((includes[0] / "cufftdx" / "cufftdx_version.hpp").read_bytes())
+    digest = hashed.hexdigest()[:12]
+    return cache_dir() / f"correlate-{length}-sm{arch}-{digest}.cubin"

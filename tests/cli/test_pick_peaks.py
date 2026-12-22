@@ -55,7 +55,7 @@ def test_peak_above_cutoff_reported():
     scores = np.full((32, 32, 32), -1.0, np.float32)
     scores[10, 10, 10], scores[14, 14, 14] = 1.0, 0.9
 
-    position, score = call_peaks(
+    position, score, *_ = call_peaks(
         _args(), _merged(scores), np.ones((5, 5, 5), np.float32)
     )
 
@@ -86,7 +86,7 @@ def _rays(**kwargs):
     args = _args(
         peak_caller="PeakCallerRecursiveMasking", min_distance=3, min_score=0.5
     )
-    position, _ = call_peaks(args, _merged(scores, **kwargs), mask)
+    position, *_ = call_peaks(args, _merged(scores, **kwargs), mask)
     return position
 
 
@@ -134,6 +134,8 @@ def test_blocks_match_the_whole_volume(caller):
     assert len(whole[0]) > 20
     np.testing.assert_array_equal(blocks[0], whole[0])
     np.testing.assert_array_equal(blocks[1], whole[1])
+    np.testing.assert_array_equal(blocks[2], whole[2])
+    np.testing.assert_array_equal(blocks[2], index[tuple(whole[0].T)])
 
 
 def test_recursive_masking_claims_across_blocks():
@@ -150,7 +152,7 @@ def test_recursive_masking_claims_across_blocks():
     budget = 48 * (32 + 2 * 7) * 8 * 8
     assert pick._block_shape(shape, 7, budget) == (32, 8, 8)
 
-    position, _ = call_peaks(args, _merged(scores), mask, budget)
+    position, *_ = call_peaks(args, _merged(scores), mask, budget)
 
     assert np.array_equal(position, [[30, 4, 4], [36, 4, 4]])
 
@@ -189,7 +191,7 @@ def test_uncapped_peaks_include_all_above_threshold():
     scores = _grid(71, 3)
     args = _args(n_peaks=100_000, min_distance=3, min_score=0.5)
 
-    position, _ = call_peaks(args, _merged(scores), np.ones((3, 3), np.float32))
+    position, *_ = call_peaks(args, _merged(scores), np.ones((3, 3), np.float32))
 
     assert len(position) == 71 * 71 > 5_000
 
@@ -198,7 +200,7 @@ def test_explicit_n_peaks_caps_result():
     scores = _grid(34, 3)
     args = _args(n_peaks=10, min_distance=3, min_score=0.5)
 
-    position, _ = call_peaks(args, _merged(scores), np.ones((3, 3), np.float32))
+    position, *_ = call_peaks(args, _merged(scores), np.ones((3, 3), np.float32))
 
     assert len(position) == 10
 

@@ -9,11 +9,7 @@ Copyright (c) 2026 European Molecular Biology Laboratory
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
-import logging
-
 __all__ = ["version"]
-
-logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 
 def version() -> str:

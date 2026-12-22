@@ -6,20 +6,27 @@ Copyright (c) 2026 European Molecular Biology Laboratory
 Author: Valentin Maurer <valentin.maurer@embl-hamburg.de>
 """
 
+import ctypes
 import logging
 import os
-from collections.abc import Callable
+import subprocess
+import threading
+from collections.abc import Callable, Sequence
 from functools import cache, partial
 from math import prod
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from .geometry import rfft_shape
+from .geometry import next_fast_len, rfft_shape
 
 __all__ = [
+    "correlate_at",
+    "correlation_layout",
+    "fast_shape",
     "inverse_scale",
     "irfftn_at",
     "multiplicity",
@@ -36,10 +43,21 @@ logger = logging.getLogger(__name__)
 _CUDA_INVERSE = ("pytme_unnorm_irfft3d", "UnnormIrfft3dDonate")
 _HOST_FORWARD = ("pytme_host_rfft", "HostRfft")
 _HOST_INVERSE = ("pytme_host_irfft", "HostIrfftDonate")
+_CORRELATE = ("pytme_correlate", "Correlate")
 
-# Loaded libraries by path, and the targets registered. Jax takes each once per process.
+# First-axis lengths cuFFTDx transforms natively; from nvidia-mathdx 25.6.
+_NATIVE = (
+    *(8, 9, 10, 12, 14, 15, 16, 18, 20, 21, 24, 25, 27, 28, 30, 32, 35, 36, 40),
+    *(42, 45, 48, 49, 50, 54, 56, 60, 63, 64, 72, 80, 81, 84, 96, 100, 108, 112),
+    *(120, 125, 128, 144, 160, 168, 180, 192, 196, 200, 216, 224, 225, 240, 243),
+    *(252, 256, 288, 300, 320, 324, 336, 343, 360, 384, 392, 400, 432, 441, 448),
+    *(480, 500, 504, 512, 576, 625, 729, 784, 900, 1000, 1024, 1296, 1728, 2048),
+)
+
+# Loaded libraries by path, and the targets registered.
 _loaded: dict[str, object] = {}
 _registered: set[str] = set()
+_lock = threading.Lock()
 
 
 def _has_cuda() -> bool:
@@ -58,40 +76,47 @@ def _on_cpu() -> bool:
 
 
 def _library(kind: str) -> str | None:
+    """Path of the ``kind`` FFT library, compiled on first use, or None."""
+    from .._ffi import build as builder
+    from .._ffi import build_target, locate
+
+    compile = builder.build if kind == "cuda" else builder.build_host
+    return _compiled(
+        f"{kind} FFT library", lambda: locate(kind) or build_target(kind), compile
+    )
+
+
+def _compiled(label: str, target: Callable, compile: Callable) -> str | None:
+    """The library at ``target()``, compiled there on first use, or None."""
     try:
-        from .._ffi import build as builder
-        from .._ffi import build_target, locate
         from ..utils import cache
 
         if not cache.enabled():
             return None
 
-        found = locate(kind)
-        if found is not None:
-            return str(found)
+        with _lock:
+            path = target()
+            if path.exists():
+                return str(path)
 
-        target = build_target(kind)
-        target.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            logger.info("Compiling the %s into %s.", label, path)
+            scratch = path.with_suffix(f".{os.getpid()}.tmp")
+            done = compile(scratch)
+            if done.returncode != 0 or not scratch.exists():
+                scratch.unlink(missing_ok=True)
+                lines = done.stderr.strip().splitlines()
+                logger.warning(
+                    "The %s did not compile, using jnp.fft:\n%s",
+                    label,
+                    "\n".join(lines[-8:]) or "the compiler printed nothing",
+                )
+                return None
 
-        logger.info("Compiling the %s FFT library into %s.", kind, target)
-        scratch = target.with_suffix(f".{os.getpid()}.tmp")
-        done = builder.build(scratch) if kind == "cuda" else builder.build_host(scratch)
-        if done.returncode != 0 or not scratch.exists():
-            scratch.unlink(missing_ok=True)
-            lines = done.stderr.strip().splitlines()
-            logger.warning(
-                "The %s FFT library did not compile, using jnp.fft:\n%s",
-                kind,
-                "\n".join(lines[-8:]) or "the compiler printed nothing",
-            )
-            return None
-
-        os.replace(scratch, target)
-        return str(target)
+            os.replace(scratch, path)
+            return str(path)
     except Exception as error:
-        logger.warning(
-            "The %s FFT library is unavailable, using jnp.fft: %s", kind, error
-        )
+        logger.warning("The %s is unavailable, using jnp.fft: %s", label, error)
         return None
 
 
@@ -110,7 +135,7 @@ def _cufft_inverse():
         ``(ft, shape) -> Array`` computing the unnormalised inverse.
     """
     path = _library("cuda") if _has_cuda() else None
-    if not _load(path, "CUDA", (_CUDA_INVERSE,)):
+    if not _load(path, "CUDA", (_CUDA_INVERSE, _CORRELATE)):
         return None
 
     inverse = _donating_inverse(_CUDA_INVERSE[0], rank_attribute=False)
@@ -119,26 +144,205 @@ def _cufft_inverse():
     return _differentiable_inverse(inverse)
 
 
+@cache
+def _correlate_library():
+    """The CUDA library with its correlation entry points typed, or None off CUDA."""
+    if _cufft_inverse() is None:
+        return None
+
+    lib = _loaded[_library("cuda")]
+    lib.CompileCorrelate.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.CorrelateSupported.argtypes = [ctypes.c_char_p]
+    return lib
+
+
+def _compile_kernel(
+    lib: ctypes.CDLL, length: int, arch: int, output: Path
+) -> subprocess.CompletedProcess:
+    """NVRTC compile of the correlation kernel into ``output``, as a finished process."""
+
+    from .._ffi import CORRELATE_SOURCE
+    from .._ffi import build as builder
+
+    includes = [str(d).encode() for d in builder.kernel_includes()]
+    log = ctypes.create_string_buffer(1 << 16)
+    code = lib.CompileCorrelate(
+        str(CORRELATE_SOURCE).encode(),
+        length,
+        arch,
+        (ctypes.c_char_p * len(includes))(*includes),
+        len(includes),
+        str(output).encode(),
+        log,
+        len(log),
+    )
+    return subprocess.CompletedProcess([], code, "", log.value.decode(errors="replace"))
+
+
+@cache
+def _cuda_correlate(length: int) -> Callable | None:
+    """The fused correlation for a first axis of ``length``, or None where unavailable."""
+    from .._ffi import build as builder
+    from .._ffi import correlate_target
+
+    missing = builder.correlate_missing()
+    if missing is not None:
+        logger.info("Correlations run unfused, %s.", missing)
+        return None
+
+    lib = _correlate_library()
+    if lib is None:
+        return None
+
+    # One kernel serves every device, so all must share an architecture.
+    archs = {device.compute_capability for device in jax.devices()}
+    if len(archs) != 1:
+        logger.info("Correlations run unfused, the GPUs differ in architecture.")
+        return None
+
+    arch = int(archs.pop().replace(".", ""))
+    kernel = _compiled(
+        f"length {length} correlation kernel",
+        lambda: correlate_target(length, arch),
+        partial(_compile_kernel, lib, length, arch),
+    )
+    # Lengths cuFFTDx covers with neither a native kernel nor one split keep the composition.
+    if kernel is None or lib.CorrelateSupported(kernel.encode()) != 1:
+        return None
+
+    def correlate(columns: Array, spectrum: Array, shape: tuple[int, ...]) -> Array:
+        lead = jnp.broadcast_shapes(columns.shape[:-3], spectrum.shape[:-3])
+        rank = len(lead) + 3
+        columns = columns.reshape((1,) * (rank - columns.ndim) + columns.shape)
+        spectrum = spectrum.reshape((1,) * (rank - spectrum.ndim) + spectrum.shape)
+
+        # The spectra before the last inverse are an output so XLA accounts for them.
+        half = (*shape[:-1], shape[-1] // 2 + 1)
+        out = (
+            jax.ShapeDtypeStruct((*lead, *shape), jnp.float32),
+            jax.ShapeDtypeStruct((*lead, *half), jnp.complex64),
+        )
+        call = jax.ffi.ffi_call(_CORRELATE[0], out, vmap_method="expand_dims")
+        return call(columns, spectrum, kernel=kernel)[0]
+
+    if not _correlates(correlate, length):
+        logger.warning(
+            "%s failed its check against jnp.fft, which is used instead.", kernel
+        )
+        return None
+    return correlate
+
+
+def _correlates(correlate: Callable, length: int) -> bool:
+    """Whether ``correlate`` reproduces ``numpy.fft`` on a small case."""
+    try:
+        shape = (length, 6, 10)
+        rng = np.random.default_rng(0)
+        term = rng.standard_normal((3, 4, 5), dtype=np.float32)
+        target = rng.standard_normal(shape, dtype=np.float32)
+        padded = np.zeros(shape, np.float32)
+        padded[:3, :4, :5] = term
+        spectrum = np.fft.rfftn(target).astype(np.complex64) / np.float32(prod(shape))
+        want = np.fft.irfftn(
+            np.conj(np.fft.rfftn(padded)) * np.fft.rfftn(target),
+            s=shape,
+            axes=(0, 1, 2),
+        )
+
+        with jax.ensure_compile_time_eval():
+            got = correlate(
+                _columns(jax.device_put(term), shape),
+                jax.device_put(np.moveaxis(spectrum, 0, -1)),
+                shape,
+            )
+        return bool(np.allclose(got, want, atol=1e-4))
+    except Exception:
+        return False
+
+
+def _columns(term: Array, shape: tuple[int, ...]) -> Array:
+    """Transform of ``term`` over the last two axes at ``shape``, first axis last."""
+    out = jnp.fft.rfft(term, n=shape[-1], axis=-1)
+    out = jnp.fft.fft(out, n=shape[-2], axis=-2)
+    return jnp.moveaxis(out, -3, -1)
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _fused_correlation(term: Array, spectrum: Array, shape: tuple[int, ...]) -> Array:
+    return _fused(shape)(_columns(term, shape), spectrum, shape)
+
+
+def _reference_correlation(
+    term: Array, spectrum: Array, shape: tuple[int, ...]
+) -> Array:
+    """The fused correlation in ``jnp.fft``, for its derivative."""
+    axes = tuple(range(-len(shape), 0))
+    natural = jnp.moveaxis(spectrum, -1, -3)
+    ft = jnp.conj(jnp.fft.rfftn(term, s=shape, axes=axes))
+    return jnp.fft.irfftn(ft * natural, s=shape, axes=axes, norm="forward")
+
+
+@_fused_correlation.defjvp
+def _fused_correlation_jvp(
+    shape: tuple[int, ...], primals: tuple, tangents: tuple
+) -> tuple[Array, Array]:
+    # Linear in both arguments, so the tangent is the correlation of each tangent.
+    (term, spectrum), (dterm, dspectrum) = primals, tangents
+    out = _fused_correlation(term, spectrum, shape)
+    tangent = _reference_correlation(dterm, spectrum, shape)
+    tangent = tangent + _reference_correlation(term, dspectrum, shape)
+    return out, tangent
+
+
+def _fused(shape: tuple[int, ...]) -> Callable | None:
+    """The fused correlation at ``shape``, or None where the composition runs."""
+    # The kernel leaves the inverse unnormalised, like the spectra inverse_scale prepares.
+    if len(shape) != 3 or _unnormalised_inverse(shape) is None or not _has_cuda():
+        return None
+
+    correlate = _cuda_correlate(shape[0])
+    if correlate is not None and _odd_volume(tuple(shape)):
+        return None
+    return correlate
+
+
+@cache
+def _odd_volume(shape: tuple[int, ...]) -> bool:
+    """Whether ``shape`` has an odd volume, warned of once per shape."""
+    odd = prod(shape) % 2 == 1
+    if odd:
+        logger.warning("Correlations at %s run unfused as the size is odd.", shape)
+    return odd
+
+
 def _load(path: str | None, platform: str, targets: tuple) -> bool:
     """Register ``targets`` of the library at ``path`` once per process."""
     if not path or not os.path.exists(path):
         return False
-    if path in _loaded:
+    with _lock:
+        if path in _loaded:
+            return True
+        try:
+            lib = ctypes.cdll.LoadLibrary(path)
+            for target, symbol in targets:
+                capsule = jax.ffi.pycapsule(getattr(lib, symbol))
+                if target not in _registered:
+                    jax.ffi.register_ffi_target(target, capsule, platform=platform)
+                    _registered.add(target)
+        except Exception as error:
+            logger.warning("%s did not load, using jnp.fft: %s", path, error)
+            return False
+        _loaded[path] = lib
         return True
-    try:
-        import ctypes
-
-        lib = ctypes.cdll.LoadLibrary(path)
-        for target, symbol in targets:
-            capsule = jax.ffi.pycapsule(getattr(lib, symbol))
-            if target not in _registered:
-                jax.ffi.register_ffi_target(target, capsule, platform=platform)
-                _registered.add(target)
-    except Exception as error:
-        logger.warning("%s did not load, using jnp.fft: %s", path, error)
-        return False
-    _loaded[path] = lib
-    return True
 
 
 def _donating_inverse(target: str, rank_attribute: bool) -> Callable:
@@ -266,6 +470,36 @@ def _round_trips(inverse: Callable, forward: Callable | None = None) -> bool:
         return False
 
 
+def fast_shape(shape: Sequence[int]) -> tuple[int, ...]:
+    """
+    Transform lengths not below ``shape`` that this install transforms fast.
+
+    Parameters
+    ----------
+    shape : sequence of int
+        Lower bound per axis.
+
+    Returns
+    -------
+    tuple of int
+        7-smooth lengths, even along the last axis. Where the fused correlation
+        runs, the first of three axes is a length cuFFTDx transforms natively, or
+        twice one.
+    """
+    from .._ffi import build as builder
+
+    fast = [next_fast_len(int(n)) for n in shape]
+
+    # cuFFT wants every real volume of a batch aligned to a complex element.
+    fast[-1] = 2 * next_fast_len(-(-int(shape[-1]) // 2))
+    if len(fast) == 3 and _has_cuda() and builder.correlate_missing() is None:
+        # The kernel splits other lengths by a radix above two.
+        fused = [m for k in _NATIVE for m in (k, 2 * k) if m >= shape[0]]
+        fast[0] = min(fused, default=fast[0])
+
+    return tuple(fast)
+
+
 def _unnormalised_inverse(shape: tuple[int, ...]) -> Callable | None:
     """The inverse that skips ``1 / N`` at ``shape``, cuFFT for 3D on CUDA, else the host library."""
     inverse = _cufft_inverse()
@@ -370,6 +604,54 @@ def irfftn_at(ft: Array, shape: tuple[int, ...]) -> Array:
     return inverse(ft, shape)
 
 
+def correlation_layout(spectrum: Array, shape: tuple[int, ...]) -> Array:
+    """
+    ``spectrum`` in the layout :func:`correlate_at` reads.
+
+    Parameters
+    ----------
+    spectrum : Array
+        Half spectrum at ``shape``, already multiplied by :func:`inverse_scale`.
+    shape : tuple of int
+        Transform shape.
+
+    Returns
+    -------
+    Array
+        ``spectrum``, with the first transform axis moved last where the fused
+        correlation runs.
+    """
+    if _fused(shape) is None:
+        return spectrum
+    return jnp.moveaxis(spectrum, -3, -1)
+
+
+def correlate_at(
+    term: Array, spectra: Sequence[Array], shape: tuple[int, ...]
+) -> tuple[Array, ...]:
+    """
+    Correlations ``irfftn_at(conj(rfftn_at(term, shape)) * s, shape)``, one per ``s``.
+
+    Parameters
+    ----------
+    term : Array
+        Real array, at most ``shape`` along every axis.
+    spectra : sequence of Array
+        Outputs of :func:`correlation_layout`.
+    shape : tuple of int
+        Transform shape.
+
+    Returns
+    -------
+    tuple of Array
+        One real array of shape ``shape`` per spectrum.
+    """
+    if _fused(shape) is None:
+        ft = jnp.conj(rfftn_at(term, shape))
+        return tuple(irfftn_at(ft * spectrum, shape) for spectrum in spectra)
+    return tuple(_fused_correlation(term, s, tuple(shape)) for s in spectra)
+
+
 def phase_ramp(
     shape: tuple[int, ...], delta: Array, index: Array | None = None
 ) -> Array:
@@ -397,7 +679,7 @@ def phase_ramp(
         index = jnp.asarray(index)
         delta = jnp.asarray(delta)
 
-        # Unrolled to keep XLA CPU's YNN fusion happy.
+        # Unrolled to keep YNN fusion happy.
         turns = sum(
             index[:, axis] * (delta[..., axis, None] / n)
             for axis, n in enumerate(shape)

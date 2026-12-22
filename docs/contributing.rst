@@ -4,7 +4,7 @@ Contributing
 Reporting an issue
 ------------------
 
-We welcome feedback, bug reports and feature requests on
+We welcome feedback, bug reports, and feature requests on
 `GitHub Issues <https://github.com/KosinskiLab/pytme/issues>`_. You can also
 ask questions or get help using pytme there.
 

@@ -17,10 +17,11 @@ import numpy as np
 from jax import Array, lax
 
 from ..fourier import (
+    correlate_at,
+    correlation_layout,
     inverse_scale,
     irfftn_at,
     multiplicity,
-    pad_to,
     phase_ramp,
     rfftn_at,
 )
@@ -221,7 +222,9 @@ def _prepare_target(
         target_mask=target_mask,
         target_filter=target_filter,
     )
-    return MapTarget(terms=spectra)
+    return MapTarget(
+        terms=tuple(correlation_layout(s, geom.fast_shape) for s in spectra)
+    )
 
 
 def _energy(
@@ -234,10 +237,7 @@ def _energy(
     window = template.mask
     if window is None:
         window = jnp.ones(template.shape, template.spectrum.real.dtype)
-    weight = jnp.conj(
-        rfftn_at(pad_to(window * window, geom.fast_shape), geom.fast_shape)
-    )
-    energy = irfftn_at(weight * target.terms[1], geom.fast_shape)
+    (energy,) = correlate_at(window * window, (target.terms[1],), geom.fast_shape)
     # The transform leaves small negative values where the windowed target is zero.
     return jnp.maximum(energy, 0)
 
@@ -297,11 +297,10 @@ def _moments(target: MapTarget, rendered: Specimen, geom: Geometry) -> SpectralM
     fast = geom.fast_shape
     windowed = rendered.data if rendered.mask is None else rendered.data * rendered.mask
 
-    spectrum = jnp.conj(rfftn_at(pad_to(windowed, fast), fast))
     # Dot to force YNN.
     flat = rendered.data.ravel()
     return SpectralMoments(
-        cross=irfftn_at(spectrum * target.terms[0], fast),
+        cross=correlate_at(windowed, (target.terms[0],), fast)[0],
         template_power=jnp.dot(flat, flat, precision=lax.Precision.HIGHEST),
         target_power=target.energy,
     )
